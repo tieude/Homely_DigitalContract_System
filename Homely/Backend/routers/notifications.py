@@ -7,7 +7,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-import pyodbc
+from psycopg2.extensions import connection as PgConnection
 
 from core.database import execute, get_db, query_all, query_one, query_scalar
 from core.security import get_current_user, require_admin
@@ -33,33 +33,33 @@ def _normalize_target_type(target_type: str | None) -> str:
     return mapping.get(val.upper(), val or "Toàn bộ")
 
 
-def _resolve_recipients(conn: pyodbc.Connection, target_type: str, target_list: list[str]) -> list[dict]:
+def _resolve_recipients(conn: PgConnection, target_type: str, target_list: list[str]) -> list[dict]:
     tt = _normalize_target_type(target_type)
     if tt == "Theo phòng" and target_list:
-        placeholders = ",".join("?" for _ in target_list)
+        placeholders = ",".join("%s" for _ in target_list)
         return query_all(
             conn,
             f"""
             SELECT DISTINCT rr.user_id
-            FROM dbo.RoomRegistrations rr
-            JOIN dbo.Rooms r ON r.room_id = rr.room_id
-            WHERE rr.status = N'ACTIVE' AND r.room_code IN ({placeholders})
+            FROM RoomRegistrations rr
+            JOIN Rooms r ON r.room_id = rr.room_id
+            WHERE rr.status = 'ACTIVE' AND r.room_code IN ({placeholders})
             """,
             tuple(target_list),
         )
     if tt == "Theo khu" and target_list:
-        placeholders = ",".join("?" for _ in target_list)
+        placeholders = ",".join("%s" for _ in target_list)
         return query_all(
             conn,
             f"""
             SELECT DISTINCT rr.user_id
-            FROM dbo.RoomRegistrations rr
-            JOIN dbo.Rooms r ON r.room_id = rr.room_id
-            WHERE rr.status = N'ACTIVE' AND r.building_block IN ({placeholders})
+            FROM RoomRegistrations rr
+            JOIN Rooms r ON r.room_id = rr.room_id
+            WHERE rr.status = 'ACTIVE' AND r.building_block IN ({placeholders})
             """,
             tuple(target_list),
         )
-    return query_all(conn, "SELECT user_id FROM dbo.Users WHERE role = N'USER' AND is_deleted = 0 AND is_active = 1")
+    return query_all(conn, "SELECT user_id FROM Users WHERE role = 'USER' AND is_deleted = FALSE AND is_active = TRUE")
 
 
 class NotificationCreateRequest(BaseModel):
@@ -100,36 +100,36 @@ class FeedbackRespondRequest(BaseModel):
     admin_reply: str | None = Field(default=None, max_length=4000)
 
 
-def _admin_stats(conn: pyodbc.Connection) -> dict:
+def _admin_stats(conn: PgConnection) -> dict:
     row = query_one(
         conn,
         """
-        SELECT COUNT_BIG(*) AS total,
-               ISNULL(SUM(CASE WHEN status = N'SENT' THEN 1 ELSE 0 END), 0) AS sent,
-               ISNULL(SUM(CASE WHEN status = N'DRAFT' THEN 1 ELSE 0 END), 0) AS draft,
-               ISNULL(SUM(CASE WHEN status = N'SENT' AND YEAR(sent_at) = YEAR(SYSDATETIMEOFFSET())
-                         AND MONTH(sent_at) = MONTH(SYSDATETIMEOFFSET()) THEN 1 ELSE 0 END), 0) AS sent_this_month
-        FROM dbo.Notifications
+        SELECT COUNT(*) AS total,
+               COALESCE(SUM(CASE WHEN status = 'SENT' THEN 1 ELSE 0 END), 0) AS sent,
+               COALESCE(SUM(CASE WHEN status = 'DRAFT' THEN 1 ELSE 0 END), 0) AS draft,
+               COALESCE(SUM(CASE WHEN status = 'SENT' AND EXTRACT(YEAR FROM sent_at) = EXTRACT(YEAR FROM NOW())
+                                  AND EXTRACT(MONTH FROM sent_at) = EXTRACT(MONTH FROM NOW()) THEN 1 ELSE 0 END), 0) AS sent_this_month
+        FROM Notifications
         """,
     )
     return row or {"total": 0, "sent": 0, "draft": 0, "sent_this_month": 0}
 
 
 @router.get("/admin/notifications/stats")
-def admin_notification_stats(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_notification_stats(_: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     return _admin_stats(conn)
 
 
 @router.get("/admin/notifications/targets/blocks")
-def admin_notification_target_blocks(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_notification_target_blocks(_: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     return query_all(
         conn,
         """
         SELECT r.building_block AS block_name,
                COUNT(DISTINCT rr.user_id) AS resident_count,
                COUNT(DISTINCT r.room_id) AS room_count
-        FROM dbo.Rooms r
-        LEFT JOIN dbo.RoomRegistrations rr ON rr.room_id = r.room_id AND rr.status = N'ACTIVE'
+        FROM Rooms r
+        LEFT JOIN RoomRegistrations rr ON rr.room_id = r.room_id AND rr.status = 'ACTIVE'
         WHERE r.deleted_at IS NULL AND r.building_block IS NOT NULL
         GROUP BY r.building_block
         ORDER BY r.building_block ASC
@@ -138,14 +138,14 @@ def admin_notification_target_blocks(_: dict = Depends(require_admin), conn: pyo
 
 
 @router.get("/admin/notifications/targets/rooms")
-def admin_notification_target_rooms(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_notification_target_rooms(_: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     return query_all(
         conn,
         """
         SELECT r.room_code, r.building_block, u.full_name AS resident_name
-        FROM dbo.Rooms r
-        LEFT JOIN dbo.RoomRegistrations rr ON rr.room_id = r.room_id AND rr.status = N'ACTIVE'
-        LEFT JOIN dbo.Users u ON u.user_id = rr.user_id
+        FROM Rooms r
+        LEFT JOIN RoomRegistrations rr ON rr.room_id = r.room_id AND rr.status = 'ACTIVE'
+        LEFT JOIN Users u ON u.user_id = rr.user_id
         WHERE r.deleted_at IS NULL
         ORDER BY r.room_code ASC
         """,
@@ -161,38 +161,38 @@ def admin_list_notifications(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=1000),
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     where = ["1=1"]
     params: list = []
     if category:
-        where.append("n.category = ?")
+        where.append("n.category = %s")
         params.append(category)
     if target_type:
-        where.append("n.target_type = ?")
+        where.append("n.target_type = %s")
         params.append(_normalize_target_type(target_type))
     if status:
-        where.append("n.status = ?")
+        where.append("n.status = %s")
         params.append(status.upper())
     if q and q.strip():
         like = f"%{q.strip()}%"
-        where.append("(n.title LIKE ? OR n.content LIKE ?)")
+        where.append("(n.title ILIKE %s OR n.content ILIKE %s)")
         params.extend([like, like])
 
     where_sql = " WHERE " + " AND ".join(where)
-    total = query_scalar(conn, f"SELECT COUNT_BIG(*) FROM dbo.Notifications n {where_sql}", tuple(params)) or 0
+    total = query_scalar(conn, f"SELECT COUNT(*) FROM Notifications n {where_sql}", tuple(params)) or 0
     skip = (page - 1) * page_size
     items = query_all(
         conn,
         f"""
         SELECT n.notification_id, n.title, n.content, n.category, n.event_date, n.target_type,
                n.target_list, n.status, n.sent_at, n.created_at,
-               ISNULL(u.full_name, N'Ban quản lý') AS sender_name
-        FROM dbo.Notifications n
-        LEFT JOIN dbo.Users u ON u.user_id = n.sender_id
+               COALESCE(u.full_name, 'Ban quản lý') AS sender_name
+        FROM Notifications n
+        LEFT JOIN Users u ON u.user_id = n.sender_id
         {where_sql}
         ORDER BY n.notification_id DESC
-        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+        OFFSET %s LIMIT %s
         """,
         tuple(params + [skip, page_size]),
     )
@@ -203,16 +203,16 @@ def admin_list_notifications(
 def admin_notification_detail(
     notification_id: int,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     row = query_one(
         conn,
         """
-        SELECT n.*, ISNULL(u.full_name, N'Ban quản lý') AS sender_name,
-               (SELECT COUNT_BIG(*) FROM dbo.NotificationRecipients nr WHERE nr.notification_id = n.notification_id) AS recipient_count
-        FROM dbo.Notifications n
-        LEFT JOIN dbo.Users u ON u.user_id = n.sender_id
-        WHERE n.notification_id = ?
+        SELECT n.*, COALESCE(u.full_name, 'Ban quản lý') AS sender_name,
+               (SELECT COUNT(*) FROM NotificationRecipients nr WHERE nr.notification_id = n.notification_id) AS recipient_count
+        FROM Notifications n
+        LEFT JOIN Users u ON u.user_id = n.sender_id
+        WHERE n.notification_id = %s
         """,
         (notification_id,),
     )
@@ -225,16 +225,16 @@ def admin_notification_detail(
 def admin_create_notification(
     payload: NotificationCreateRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     ev_date = payload.event_date or date.today().isoformat()
     norm_tt = _normalize_target_type(payload.target_type)
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.Notifications (title, content, category, event_date, target_type, target_list, status, sender_id)
-        OUTPUT INSERTED.notification_id
-        VALUES (?, ?, ?, ?, ?, ?, N'DRAFT', ?)
+        INSERT INTO Notifications (title, content, category, event_date, target_type, target_list, status, sender_id)
+        VALUES (%s, %s, %s, %s, %s, %s, 'DRAFT', %s)
+        RETURNING notification_id
         """,
         (
             payload.title.strip(),
@@ -263,37 +263,37 @@ def admin_update_notification(
     notification_id: int,
     payload: NotificationUpdateRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    notif = query_one(conn, "SELECT status FROM dbo.Notifications WHERE notification_id = ?", (notification_id,))
+    notif = query_one(conn, "SELECT status FROM Notifications WHERE notification_id = %s", (notification_id,))
     if not notif:
         raise HTTPException(status_code=404, detail="Không tìm thấy thông báo.")
 
     updates = []
     params = []
     if payload.title is not None:
-        updates.append("title = ?")
+        updates.append("title = %s")
         params.append(payload.title.strip())
     if payload.content is not None:
-        updates.append("content = ?")
+        updates.append("content = %s")
         params.append(payload.content.strip())
     if payload.category is not None:
-        updates.append("category = ?")
+        updates.append("category = %s")
         params.append(payload.category.strip())
     if payload.event_date is not None:
-        updates.append("event_date = ?")
+        updates.append("event_date = %s")
         params.append(payload.event_date)
     if notif["status"] != "SENT":
         if payload.target_type is not None:
-            updates.append("target_type = ?")
+            updates.append("target_type = %s")
             params.append(_normalize_target_type(payload.target_type))
         if payload.target_list is not None:
-            updates.append("target_list = ?")
+            updates.append("target_list = %s")
             params.append(json.dumps(payload.target_list, ensure_ascii=False))
 
     if updates:
         params.append(notification_id)
-        execute(conn, f"UPDATE dbo.Notifications SET {', '.join(updates)} WHERE notification_id = ?", tuple(params), commit=True)
+        execute(conn, f"UPDATE Notifications SET {', '.join(updates)} WHERE notification_id = %s", tuple(params), commit=True)
     return admin_notification_detail(notification_id, admin_user, conn)
 
 
@@ -302,9 +302,9 @@ def admin_send_notification(
     notification_id: int,
     payload: SendNotificationRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    notif = query_one(conn, "SELECT notification_id, status FROM dbo.Notifications WHERE notification_id = ?", (notification_id,))
+    notif = query_one(conn, "SELECT notification_id, status FROM Notifications WHERE notification_id = %s", (notification_id,))
     if not notif:
         raise HTTPException(status_code=404, detail="Không tìm thấy thông báo.")
     if notif["status"] == "SENT":
@@ -319,16 +319,17 @@ def admin_send_notification(
     for r in recipients:
         cur.execute(
             """
-            IF NOT EXISTS (SELECT 1 FROM dbo.NotificationRecipients WHERE notification_id = ? AND user_id = ?)
-                INSERT INTO dbo.NotificationRecipients (notification_id, user_id, is_read) VALUES (?, ?, 0)
+            INSERT INTO NotificationRecipients (notification_id, user_id, is_read)
+            VALUES (%s, %s, FALSE)
+            ON CONFLICT (notification_id, user_id) DO NOTHING
             """,
-            (notification_id, r["user_id"], notification_id, r["user_id"]),
+            (notification_id, r["user_id"]),
         )
     cur.execute(
         """
-        UPDATE dbo.Notifications
-        SET status = N'SENT', sent_at = SYSDATETIMEOFFSET(), target_type = ?, target_list = ?, sender_id = ?
-        WHERE notification_id = ?
+        UPDATE Notifications
+        SET status = 'SENT', sent_at = NOW(), target_type = %s, target_list = %s, sender_id = %s
+        WHERE notification_id = %s
         """,
         (norm_tt, json.dumps(payload.target_list, ensure_ascii=False), int(admin_user["user_id"]), notification_id),
     )
@@ -342,13 +343,13 @@ def admin_send_notification(
 
 
 @router.delete("/admin/notifications/{notification_id}")
-def admin_delete_notification(notification_id: int, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
-    notif = query_one(conn, "SELECT status FROM dbo.Notifications WHERE notification_id = ?", (notification_id,))
+def admin_delete_notification(notification_id: int, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
+    notif = query_one(conn, "SELECT status FROM Notifications WHERE notification_id = %s", (notification_id,))
     if not notif:
         raise HTTPException(status_code=404, detail="Không tìm thấy thông báo.")
     if notif["status"] == "SENT":
         raise HTTPException(status_code=409, detail="Không thể xóa thông báo đã gửi tới cư dân.")
-    execute(conn, "DELETE FROM dbo.Notifications WHERE notification_id = ?", (notification_id,), commit=True)
+    execute(conn, "DELETE FROM Notifications WHERE notification_id = %s", (notification_id,), commit=True)
     return {"message": "Đã xóa bản nháp thông báo."}
 
 
@@ -360,22 +361,22 @@ def admin_list_feedbacks(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=1000),
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     where = ["1=1"]
     params: list = []
     if status:
-        where.append("rf.status = ?")
+        where.append("rf.status = %s")
         params.append(status.upper())
     if q and q.strip():
         like = f"%{q.strip()}%"
-        where.append("(rf.title LIKE ? OR rf.description LIKE ? OR rf.room_code LIKE ? OR u.full_name LIKE ?)")
+        where.append("(rf.title ILIKE %s OR rf.description ILIKE %s OR rf.room_code ILIKE %s OR u.full_name ILIKE %s)")
         params.extend([like, like, like, like])
 
     where_sql = " WHERE " + " AND ".join(where)
     total = query_scalar(
         conn,
-        f"SELECT COUNT_BIG(*) FROM dbo.ResidentFeedbacks rf JOIN dbo.Users u ON u.user_id = rf.user_id {where_sql}",
+        f"SELECT COUNT(*) FROM ResidentFeedbacks rf JOIN Users u ON u.user_id = rf.user_id {where_sql}",
         tuple(params),
     ) or 0
     skip = (page - 1) * page_size
@@ -386,17 +387,17 @@ def admin_list_feedbacks(
                rf.title, rf.description, rf.room_code, rf.image_url, rf.status,
                rf.admin_reply, rf.created_at, rf.updated_at, rf.resolved_at,
                u.full_name AS resident_name, u.phone AS resident_phone, u.email AS resident_email
-        FROM dbo.ResidentFeedbacks rf
-        JOIN dbo.Users u ON u.user_id = rf.user_id
+        FROM ResidentFeedbacks rf
+        JOIN Users u ON u.user_id = rf.user_id
         {where_sql}
-        ORDER BY CASE WHEN rf.status = N'PENDING' THEN 0 WHEN rf.status = N'IN_PROGRESS' THEN 1 ELSE 2 END,
+        ORDER BY CASE WHEN rf.status = 'PENDING' THEN 0 WHEN rf.status = 'IN_PROGRESS' THEN 1 ELSE 2 END,
                  rf.feedback_id DESC
-        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+        OFFSET %s LIMIT %s
         """,
         tuple(params + [skip, page_size]),
     )
     pending_count = query_scalar(
-        conn, "SELECT COUNT_BIG(*) FROM dbo.ResidentFeedbacks WHERE status IN (N'PENDING', N'IN_PROGRESS')"
+        conn, "SELECT COUNT(*) FROM ResidentFeedbacks WHERE status IN ('PENDING', 'IN_PROGRESS')"
     ) or 0
     return {"items": items, "total": total, "page": page, "page_size": page_size, "pending_count": pending_count}
 
@@ -406,21 +407,21 @@ def admin_respond_feedback(
     feedback_id: int,
     payload: FeedbackRespondRequest,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    fb = query_one(conn, "SELECT feedback_id FROM dbo.ResidentFeedbacks WHERE feedback_id = ?", (feedback_id,))
+    fb = query_one(conn, "SELECT feedback_id FROM ResidentFeedbacks WHERE feedback_id = %s", (feedback_id,))
     if not fb:
         raise HTTPException(status_code=404, detail="Không tìm thấy phản ánh.")
     reply_val = payload.admin_reply.strip() if payload.admin_reply else None
     execute(
         conn,
         """
-        UPDATE dbo.ResidentFeedbacks
-        SET status = ?,
-            admin_reply = ?,
-            updated_at = SYSDATETIMEOFFSET(),
-            resolved_at = CASE WHEN ? = N'RESOLVED' THEN SYSDATETIMEOFFSET() ELSE NULL END
-        WHERE feedback_id = ?
+        UPDATE ResidentFeedbacks
+        SET status = %s,
+            admin_reply = %s,
+            updated_at = NOW(),
+            resolved_at = CASE WHEN %s = 'RESOLVED' THEN NOW() ELSE NULL END
+        WHERE feedback_id = %s
         """,
         (payload.status, reply_val, payload.status, feedback_id),
         commit=True,
@@ -429,13 +430,13 @@ def admin_respond_feedback(
 
 
 # --- USER NOTIFICATIONS & FEEDBACKS ---
-def _user_stats(conn: pyodbc.Connection, uid: int) -> dict:
-    unread = query_scalar(conn, "SELECT COUNT_BIG(*) FROM dbo.NotificationRecipients WHERE user_id = ? AND is_read = 0", (uid,)) or 0
-    total = query_scalar(conn, "SELECT COUNT_BIG(*) FROM dbo.NotificationRecipients WHERE user_id = ?", (uid,)) or 0
-    feedback_total = query_scalar(conn, "SELECT COUNT_BIG(*) FROM dbo.ResidentFeedbacks WHERE user_id = ?", (uid,)) or 0
+def _user_stats(conn: PgConnection, uid: int) -> dict:
+    unread = query_scalar(conn, "SELECT COUNT(*) FROM NotificationRecipients WHERE user_id = %s AND is_read = FALSE", (uid,)) or 0
+    total = query_scalar(conn, "SELECT COUNT(*) FROM NotificationRecipients WHERE user_id = %s", (uid,)) or 0
+    feedback_total = query_scalar(conn, "SELECT COUNT(*) FROM ResidentFeedbacks WHERE user_id = %s", (uid,)) or 0
     feedback_pending = query_scalar(
         conn,
-        "SELECT COUNT_BIG(*) FROM dbo.ResidentFeedbacks WHERE user_id = ? AND status IN (N'PENDING', N'IN_PROGRESS')",
+        "SELECT COUNT(*) FROM ResidentFeedbacks WHERE user_id = %s AND status IN ('PENDING', 'IN_PROGRESS')",
         (uid,),
     ) or 0
     return {
@@ -447,7 +448,7 @@ def _user_stats(conn: pyodbc.Connection, uid: int) -> dict:
 
 
 @router.get("/user/notifications/stats")
-def user_notification_stats(current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def user_notification_stats(current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     return _user_stats(conn, int(current_user["user_id"]))
 
 
@@ -459,26 +460,26 @@ def user_list_notifications(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=1000),
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     uid = int(current_user["user_id"])
-    where = ["nr.user_id = ?"]
+    where = ["nr.user_id = %s"]
     params: list = [uid]
     if category:
-        where.append("n.category = ?")
+        where.append("n.category = %s")
         params.append(category)
     if is_read is not None:
-        where.append("nr.is_read = ?")
-        params.append(1 if is_read else 0)
+        where.append("nr.is_read = %s")
+        params.append(bool(is_read))
     if q and q.strip():
         like = f"%{q.strip()}%"
-        where.append("(n.title LIKE ? OR n.content LIKE ?)")
+        where.append("(n.title ILIKE %s OR n.content ILIKE %s)")
         params.extend([like, like])
 
     where_sql = " WHERE " + " AND ".join(where)
     total = query_scalar(
         conn,
-        f"SELECT COUNT_BIG(*) FROM dbo.NotificationRecipients nr JOIN dbo.Notifications n ON n.notification_id = nr.notification_id {where_sql}",
+        f"SELECT COUNT(*) FROM NotificationRecipients nr JOIN Notifications n ON n.notification_id = nr.notification_id {where_sql}",
         tuple(params),
     ) or 0
     skip = (page - 1) * page_size
@@ -487,14 +488,14 @@ def user_list_notifications(
         f"""
         SELECT n.notification_id, n.title, n.content, n.category, n.event_date,
                n.target_type, n.target_list, n.sent_at,
-               ISNULL(u.full_name, N'Ban quản lý') AS sender_name,
+               COALESCE(u.full_name, 'Ban quản lý') AS sender_name,
                nr.is_read, nr.read_at
-        FROM dbo.NotificationRecipients nr
-        JOIN dbo.Notifications n ON n.notification_id = nr.notification_id
-        LEFT JOIN dbo.Users u ON u.user_id = n.sender_id
+        FROM NotificationRecipients nr
+        JOIN Notifications n ON n.notification_id = nr.notification_id
+        LEFT JOIN Users u ON u.user_id = n.sender_id
         {where_sql}
         ORDER BY n.sent_at DESC, n.notification_id DESC
-        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+        OFFSET %s LIMIT %s
         """,
         tuple(params + [skip, page_size]),
     )
@@ -506,7 +507,7 @@ def user_notification_detail(
     notification_id: int,
     mark_read: bool = True,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     uid = int(current_user["user_id"])
     row = query_one(
@@ -514,12 +515,12 @@ def user_notification_detail(
         """
         SELECT n.notification_id, n.title, n.content, n.category, n.event_date,
                n.target_type, n.target_list, n.sent_at,
-               ISNULL(u.full_name, N'Ban quản lý') AS sender_name,
+               COALESCE(u.full_name, 'Ban quản lý') AS sender_name,
                nr.is_read, nr.read_at
-        FROM dbo.NotificationRecipients nr
-        JOIN dbo.Notifications n ON n.notification_id = nr.notification_id
-        LEFT JOIN dbo.Users u ON u.user_id = n.sender_id
-        WHERE nr.user_id = ? AND n.notification_id = ?
+        FROM NotificationRecipients nr
+        JOIN Notifications n ON n.notification_id = nr.notification_id
+        LEFT JOIN Users u ON u.user_id = n.sender_id
+        WHERE nr.user_id = %s AND n.notification_id = %s
         """,
         (uid, notification_id),
     )
@@ -528,7 +529,7 @@ def user_notification_detail(
     if mark_read and not row["is_read"]:
         execute(
             conn,
-            "UPDATE dbo.NotificationRecipients SET is_read = 1, read_at = SYSDATETIMEOFFSET() WHERE user_id = ? AND notification_id = ?",
+            "UPDATE NotificationRecipients SET is_read = TRUE, read_at = NOW() WHERE user_id = %s AND notification_id = %s",
             (uid, notification_id),
             commit=True,
         )
@@ -540,17 +541,17 @@ def user_notification_detail(
 def user_mark_notification_read(
     notification_id: int,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     return user_notification_detail(notification_id, True, current_user, conn)
 
 
 @router.post("/user/notifications/mark-all-read")
-def user_mark_all_read(current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def user_mark_all_read(current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     uid = int(current_user["user_id"])
     affected = execute(
         conn,
-        "UPDATE dbo.NotificationRecipients SET is_read = 1, read_at = SYSDATETIMEOFFSET() WHERE user_id = ? AND is_read = 0",
+        "UPDATE NotificationRecipients SET is_read = TRUE, read_at = NOW() WHERE user_id = %s AND is_read = FALSE",
         (uid,),
         commit=True,
     )
@@ -561,7 +562,7 @@ def user_mark_all_read(current_user: dict = Depends(get_current_user), conn: pyo
 def create_feedback(
     payload: FeedbackCreateRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     image_url: str | None = None
     if payload.image_base64:
@@ -579,15 +580,15 @@ def create_feedback(
             f.write(raw)
         image_url = f"/api/feedbacks/image/{filename}"
 
-    room_row = query_one(conn, "SELECT room_id FROM dbo.Rooms WHERE room_code = ? AND deleted_at IS NULL", (payload.room_code.strip(),))
+    room_row = query_one(conn, "SELECT room_id FROM Rooms WHERE room_code = %s AND deleted_at IS NULL", (payload.room_code.strip(),))
     room_id = int(room_row["room_id"]) if room_row else None
 
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.ResidentFeedbacks (user_id, room_id, notification_id, title, description, room_code, image_url, status)
-        OUTPUT INSERTED.feedback_id
-        VALUES (?, ?, ?, ?, ?, ?, ?, N'PENDING')
+        INSERT INTO ResidentFeedbacks (user_id, room_id, notification_id, title, description, room_code, image_url, status)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING')
+        RETURNING feedback_id
         """,
         (
             int(current_user["user_id"]),
@@ -605,14 +606,14 @@ def create_feedback(
 
 
 @router.get("/user/feedbacks")
-def list_my_feedbacks(current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def list_my_feedbacks(current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     return query_all(
         conn,
         """
         SELECT feedback_id, user_id, room_id, notification_id, title, description,
                room_code, image_url, status, admin_reply, created_at, updated_at, resolved_at
-        FROM dbo.ResidentFeedbacks
-        WHERE user_id = ?
+        FROM ResidentFeedbacks
+        WHERE user_id = %s
         ORDER BY feedback_id DESC
         """,
         (int(current_user["user_id"]),),

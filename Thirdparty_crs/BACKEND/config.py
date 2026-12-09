@@ -1,26 +1,41 @@
-﻿"""
+"""
 =============================================================================
 HOMELY THIRD-PARTY CERTIFICATE AUTHORITY (EXTERNAL CA) CONFIGURATION
 =============================================================================
-Tất cả cấu hình hệ thống được tập trung duy nhất tại file này.
-Đánh dấu '# [CẦN ĐIỀN KHI TRIỂN KHAI]' cho các biến cần cấu hình khi đưa vào thực tế.
+Cấu hình kết nối PostgreSQL, SMTP và máy chủ CA qua biến môi trường (.env).
 =============================================================================
 """
 
-# [CẦN ĐIỀN KHI TRIỂN KHAI] 1. Tên máy chủ SQL Server (Mặc định 'localhost' hoặc 'DESKTOP-XXX\SQLEXPRESS')
-DB_SERVER = "localhost"
+import os
+from pathlib import Path
+from dotenv import load_dotenv
 
-# [CẦN ĐIỀN KHI TRIỂN KHAI] 2. Tên cơ sở dữ liệu chứng thực chữ ký số (Mặc định 'External_CA_DB')
-DB_NAME = "External_CA_DB"
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 
-# [CẦN ĐIỀN KHI TRIỂN KHAI] 3. Địa chỉ Gmail gửi OTP (Để trống sẽ tự fallback in mã OTP ra Terminal để test ngay)
-SMTP_EMAIL = "longfada001@gmail.com"
+DB_HOST = os.getenv("DB_HOST", "localhost")
+DB_PORT = int(os.getenv("DB_PORT", "5432"))
+DB_NAME = os.getenv("DB_NAME", "external_ca_db")
+DB_USER = os.getenv("DB_USER", "postgres")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 
-# [CẦN ĐIỀN KHI TRIỂN KHAI] 4. Mật khẩu ứng dụng Gmail (Google App Password 16 chữ cái, để trống nếu test qua Terminal)
-SMTP_APP_PASSWORD = "mval xfbb iwaq sblq"
+SMTP_EMAIL = os.getenv("SMTP_EMAIL", "")
+SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "")
 
-# [CẦN ĐIỀN KHI TRIỂN KHAI] 5. Địa chỉ IP lắng nghe ('0.0.0.0' để mở toàn mạng LAN, hoặc '127.0.0.1' chạy nội bộ)
-CA_HOST = "127.0.0.1"
+CA_HOST = os.getenv("CA_HOST", "0.0.0.0")
+CA_PORT = int(os.getenv("CA_PORT", "5050"))
 
-# [CẦN ĐIỀN KHI TRIỂN KHAI] 6. Cổng mạng lắng nghe của CA Server (Mặc định là 5050 theo đúng quy chuẩn dự án)
-CA_PORT = 5050
+
+def build_conn_kwargs() -> dict:
+    """Trả về tham số kết nối cho psycopg2.connect."""
+    if DATABASE_URL:
+        return {"dsn": DATABASE_URL, "connect_timeout": 5}
+    return {
+        "host": DB_HOST,
+        "port": DB_PORT,
+        "dbname": DB_NAME,
+        "user": DB_USER,
+        "password": DB_PASSWORD,
+        "connect_timeout": 5,
+    }

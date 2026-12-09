@@ -4,7 +4,7 @@ import calendar
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-import pyodbc
+from psycopg2.extensions import connection as PgConnection
 
 from core.database import execute, get_db, query_all, query_one, query_scalar
 from core.security import get_current_user, require_admin
@@ -51,29 +51,29 @@ def list_rooms(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=1000),
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     expire_overdue_contracts(conn)
     where = ["r.deleted_at IS NULL"]
     params: list = []
     if str(current_user["role"]).upper() != "ADMIN":
-        where.append("r.current_occupants < r.max_occupants AND r.status <> N'MAINTENANCE'")
+        where.append("r.current_occupants < r.max_occupants AND r.status <> 'MAINTENANCE'")
     if building_block:
-        where.append("r.building_block = ?")
+        where.append("r.building_block = %s")
         params.append(building_block)
     if floor_no is not None:
-        where.append("r.floor_no = ?")
+        where.append("r.floor_no = %s")
         params.append(floor_no)
     if status:
-        where.append("r.status = ?")
+        where.append("r.status = %s")
         params.append(status.upper())
     if q and q.strip():
         like = f"%{q.strip()}%"
-        where.append("(r.room_code LIKE ? OR r.room_name LIKE ? OR r.description LIKE ?)")
+        where.append("(r.room_code ILIKE %s OR r.room_name ILIKE %s OR r.description ILIKE %s)")
         params.extend([like, like, like])
 
     where_sql = " WHERE " + " AND ".join(where)
-    total = query_scalar(conn, f"SELECT COUNT_BIG(*) FROM dbo.Rooms r {where_sql}", tuple(params)) or 0
+    total = query_scalar(conn, f"SELECT COUNT(*) FROM Rooms r {where_sql}", tuple(params)) or 0
     skip = (page - 1) * page_size
     items = query_all(
         conn,
@@ -81,10 +81,10 @@ def list_rooms(
         SELECT r.room_id, r.room_code, r.room_name, r.building_id, r.building_block, r.floor_no,
                r.area_m2, r.rent_price, r.deposit_amount, r.max_occupants, r.current_occupants, r.amenities, r.description,
                r.status, r.created_at, r.updated_at
-        FROM dbo.Rooms r
+        FROM Rooms r
         {where_sql}
         ORDER BY r.building_block ASC, r.floor_no ASC, r.room_code ASC
-        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+        OFFSET %s LIMIT %s
         """,
         tuple(params + [skip, page_size]),
     )
@@ -92,16 +92,16 @@ def list_rooms(
 
 
 @router.get("/stats")
-def room_stats(_: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def room_stats(_: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     expire_overdue_contracts(conn)
     row = query_one(
         conn,
         """
-        SELECT COUNT_BIG(*) AS total_rooms,
-               SUM(CASE WHEN status = N'AVAILABLE' THEN 1 ELSE 0 END) AS available_rooms,
-               SUM(CASE WHEN status = N'REGISTERED' THEN 1 ELSE 0 END) AS registered_rooms,
-               SUM(CASE WHEN status = N'MAINTENANCE' THEN 1 ELSE 0 END) AS maintenance_rooms
-        FROM dbo.Rooms
+        SELECT COUNT(*) AS total_rooms,
+               COALESCE(SUM(CASE WHEN status = 'AVAILABLE' THEN 1 ELSE 0 END), 0) AS available_rooms,
+               COALESCE(SUM(CASE WHEN status = 'REGISTERED' THEN 1 ELSE 0 END), 0) AS registered_rooms,
+               COALESCE(SUM(CASE WHEN status = 'MAINTENANCE' THEN 1 ELSE 0 END), 0) AS maintenance_rooms
+        FROM Rooms
         WHERE deleted_at IS NULL
         """,
     )
@@ -109,9 +109,9 @@ def room_stats(_: dict = Depends(get_current_user), conn: pyodbc.Connection = De
 
 
 @router.get("/filters")
-def room_filters(_: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
-    blocks = query_all(conn, "SELECT DISTINCT building_block FROM dbo.Rooms WHERE deleted_at IS NULL ORDER BY building_block")
-    floors = query_all(conn, "SELECT DISTINCT floor_no FROM dbo.Rooms WHERE deleted_at IS NULL ORDER BY floor_no")
+def room_filters(_: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
+    blocks = query_all(conn, "SELECT DISTINCT building_block FROM Rooms WHERE deleted_at IS NULL ORDER BY building_block")
+    floors = query_all(conn, "SELECT DISTINCT floor_no FROM Rooms WHERE deleted_at IS NULL ORDER BY floor_no")
     return {
         "building_blocks": [b["building_block"] for b in blocks],
         "floors": [f["floor_no"] for f in floors],
@@ -119,30 +119,32 @@ def room_filters(_: dict = Depends(get_current_user), conn: pyodbc.Connection = 
 
 
 @router.get("/me")
-def get_my_room(current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def get_my_room(current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     expire_overdue_contracts(conn)
     user_id = int(current_user["user_id"])
     active_contract = query_one(
         conn,
         """
-        SELECT TOP (1) contract_id, contract_code, status
-        FROM dbo.Contracts
-        WHERE resident_id = ?
-          AND status IN (N'Pending_Approval', N'Draft', N'Pending_User_Sign', N'Pending_Admin_Sign', N'Completed', N'Active', N'Expiring_Soon')
+        SELECT contract_id, contract_code, status
+        FROM Contracts
+        WHERE resident_id = %s
+          AND status IN ('Pending_Approval', 'Draft', 'Pending_User_Sign', 'Pending_Admin_Sign', 'Completed', 'Active', 'Expiring_Soon')
         ORDER BY contract_id DESC
+        LIMIT 1
         """,
         (user_id,),
     )
     reg = query_one(
         conn,
         """
-        SELECT TOP (1) rr.registration_id, rr.room_id, rr.move_in_date, rr.lease_months, rr.status,
+        SELECT rr.registration_id, rr.room_id, rr.move_in_date, rr.lease_months, rr.status,
                r.room_code, r.room_name, r.building_block, r.floor_no, r.area_m2, r.rent_price,
                r.deposit_amount, r.max_occupants, r.current_occupants, r.amenities, r.description
-        FROM dbo.RoomRegistrations rr
-        JOIN dbo.Rooms r ON r.room_id = rr.room_id
-        WHERE rr.user_id = ? AND rr.status = N'ACTIVE' AND r.deleted_at IS NULL
+        FROM RoomRegistrations rr
+        JOIN Rooms r ON r.room_id = rr.room_id
+        WHERE rr.user_id = %s AND rr.status = 'ACTIVE' AND r.deleted_at IS NULL
         ORDER BY rr.registration_id DESC
+        LIMIT 1
         """,
         (user_id,),
     )
@@ -161,8 +163,8 @@ def get_my_room(current_user: dict = Depends(get_current_user), conn: pyodbc.Con
         conn,
         """
         SELECT member_id, full_name, cccd_masked, date_of_birth, relationship
-        FROM dbo.RegistrationMembers
-        WHERE registration_id = ? AND moved_out_at IS NULL
+        FROM RegistrationMembers
+        WHERE registration_id = %s AND moved_out_at IS NULL
         ORDER BY member_id ASC
         """,
         (reg["registration_id"],),
@@ -170,11 +172,12 @@ def get_my_room(current_user: dict = Depends(get_current_user), conn: pyodbc.Con
     recent_invoices = query_all(
         conn,
         """
-        SELECT TOP (3) i.invoice_id, i.invoice_code, bc.billing_month, i.total_amount, i.due_date, i.status, i.note
-        FROM dbo.Invoices i
-        JOIN dbo.BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
-        WHERE i.room_id = ? AND i.user_id = ? AND i.status <> N'CANCELLED'
+        SELECT i.invoice_id, i.invoice_code, bc.billing_month, i.total_amount, i.due_date, i.status, i.note
+        FROM Invoices i
+        JOIN BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
+        WHERE i.room_id = %s AND i.user_id = %s AND i.status <> 'CANCELLED'
         ORDER BY i.created_at DESC
+        LIMIT 3
         """,
         (reg["room_id"], user_id),
     )
@@ -182,8 +185,8 @@ def get_my_room(current_user: dict = Depends(get_current_user), conn: pyodbc.Con
         conn,
         """
         SELECT contract_id, contract_code, title, start_date, end_date, monthly_price, status
-        FROM dbo.Contracts
-        WHERE room_id = ? AND resident_id = ?
+        FROM Contracts
+        WHERE room_id = %s AND resident_id = %s
         ORDER BY contract_id DESC
         """,
         (reg["room_id"], user_id),
@@ -200,15 +203,15 @@ def get_my_room(current_user: dict = Depends(get_current_user), conn: pyodbc.Con
 
 
 @router.get("/{room_id}")
-def get_room_detail(room_id: int, _: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def get_room_detail(room_id: int, _: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     row = query_one(
         conn,
         """
         SELECT room_id, room_code, room_name, building_id, building_block, floor_no,
                area_m2, rent_price, deposit_amount, max_occupants, current_occupants, amenities, description,
                status, created_at, updated_at
-        FROM dbo.Rooms
-        WHERE room_id = ? AND deleted_at IS NULL
+        FROM Rooms
+        WHERE room_id = %s AND deleted_at IS NULL
         """,
         (room_id,),
     )
@@ -218,21 +221,21 @@ def get_room_detail(room_id: int, _: dict = Depends(get_current_user), conn: pyo
 
 
 @router.post("", status_code=201)
-def create_room(payload: RoomCreateRequest, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def create_room(payload: RoomCreateRequest, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     code = payload.room_code.strip().upper()
-    dup = query_one(conn, "SELECT room_id FROM dbo.Rooms WHERE room_code = ? AND deleted_at IS NULL", (code,))
+    dup = query_one(conn, "SELECT room_id FROM Rooms WHERE room_code = %s AND deleted_at IS NULL", (code,))
     if dup:
         raise HTTPException(status_code=409, detail=f"Mã phòng {code} đã tồn tại.")
 
-    bld = query_one(conn, "SELECT TOP (1) building_id FROM dbo.Buildings WHERE building_code = ?", (payload.building_block.strip(),))
+    bld = query_one(conn, "SELECT building_id FROM Buildings WHERE building_code = %s LIMIT 1", (payload.building_block.strip(),))
     bld_id = bld["building_id"] if bld else None
 
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.Rooms (room_code, room_name, building_id, building_block, floor_no, area_m2, rent_price, deposit_amount, max_occupants, amenities, description, status)
-        OUTPUT INSERTED.room_id
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, N'AVAILABLE')
+        INSERT INTO Rooms (room_code, room_name, building_id, building_block, floor_no, area_m2, rent_price, deposit_amount, max_occupants, amenities, description, status)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'AVAILABLE')
+        RETURNING room_id
         """,
         (
             code,
@@ -258,22 +261,22 @@ def update_room(
     room_id: int,
     payload: RoomUpdateRequest,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     updates = []
     params = []
     for field in ("room_name", "building_block", "floor_no", "area_m2", "rent_price", "deposit_amount", "max_occupants", "amenities", "description"):
         val = getattr(payload, field)
         if val is not None:
-            updates.append(f"{field} = ?")
+            updates.append(f"{field} = %s")
             params.append(val)
 
     if updates:
-        updates.append("updated_at = SYSDATETIMEOFFSET()")
+        updates.append("updated_at = NOW()")
         params.append(room_id)
         affected = execute(
             conn,
-            f"UPDATE dbo.Rooms SET {', '.join(updates)} WHERE room_id = ? AND deleted_at IS NULL",
+            f"UPDATE Rooms SET {', '.join(updates)} WHERE room_id = %s AND deleted_at IS NULL",
             tuple(params),
             commit=True,
         )
@@ -287,14 +290,14 @@ def update_room_status(
     room_id: int,
     payload: RoomStatusRequest,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     st = payload.status.strip().upper()
     if st not in ("AVAILABLE", "REGISTERED", "MAINTENANCE"):
         raise HTTPException(status_code=400, detail="Trạng thái phòng phải là AVAILABLE, REGISTERED hoặc MAINTENANCE.")
     affected = execute(
         conn,
-        "UPDATE dbo.Rooms SET status = ?, updated_at = SYSDATETIMEOFFSET() WHERE room_id = ? AND deleted_at IS NULL",
+        "UPDATE Rooms SET status = %s, updated_at = NOW() WHERE room_id = %s AND deleted_at IS NULL",
         (st, room_id),
         commit=True,
     )
@@ -304,17 +307,17 @@ def update_room_status(
 
 
 @router.delete("/{room_id}")
-def delete_room(room_id: int, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def delete_room(room_id: int, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     active_reg = query_one(
         conn,
-        "SELECT registration_id FROM dbo.RoomRegistrations WHERE room_id = ? AND status IN (N'PENDING', N'ACTIVE')",
+        "SELECT registration_id FROM RoomRegistrations WHERE room_id = %s AND status IN ('PENDING', 'ACTIVE')",
         (room_id,),
     )
     if active_reg:
         raise HTTPException(status_code=409, detail="Không thể xóa phòng đang có cư dân ở hoặc đang chờ duyệt.")
     affected = execute(
         conn,
-        "UPDATE dbo.Rooms SET deleted_at = SYSDATETIMEOFFSET(), updated_at = SYSDATETIMEOFFSET() WHERE room_id = ? AND deleted_at IS NULL",
+        "UPDATE Rooms SET deleted_at = NOW(), updated_at = NOW() WHERE room_id = %s AND deleted_at IS NULL",
         (room_id,),
         commit=True,
     )
@@ -324,14 +327,14 @@ def delete_room(room_id: int, _: dict = Depends(require_admin), conn: pyodbc.Con
 
 
 @router.get("/{room_id}/residents")
-def get_room_residents(room_id: int, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def get_room_residents(room_id: int, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     residents = query_all(
         conn,
         """
         SELECT rr.registration_id, rr.user_id, u.full_name, u.email, u.phone, u.cccd_masked, rr.move_in_date, rr.status
-        FROM dbo.RoomRegistrations rr
-        JOIN dbo.Users u ON u.user_id = rr.user_id
-        WHERE rr.room_id = ? AND rr.status = N'ACTIVE'
+        FROM RoomRegistrations rr
+        JOIN Users u ON u.user_id = rr.user_id
+        WHERE rr.room_id = %s AND rr.status = 'ACTIVE'
         """,
         (room_id,),
     )
@@ -339,9 +342,9 @@ def get_room_residents(room_id: int, _: dict = Depends(require_admin), conn: pyo
         conn,
         """
         SELECT c.contract_id, c.contract_code, c.title, u.full_name AS resident_name, c.start_date, c.end_date, c.status
-        FROM dbo.Contracts c
-        JOIN dbo.Users u ON u.user_id = c.resident_id
-        WHERE c.room_id = ?
+        FROM Contracts c
+        JOIN Users u ON u.user_id = c.resident_id
+        WHERE c.room_id = %s
         ORDER BY c.contract_id DESC
         """,
         (room_id,),
@@ -359,7 +362,7 @@ def register_room_for_user(
     room_id: int,
     payload: RegisterRoomRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     """Cư dân gửi yêu cầu thuê phòng còn trống (6–24 tháng, chờ Admin duyệt tạo hợp đồng)."""
     expire_overdue_contracts(conn)
@@ -371,7 +374,7 @@ def register_room_for_user(
 
     existing_reg = query_one(
         conn,
-        "SELECT TOP (1) registration_id FROM dbo.RoomRegistrations WHERE user_id = ? AND status IN (N'PENDING', N'ACTIVE')",
+        "SELECT registration_id FROM RoomRegistrations WHERE user_id = %s AND status IN ('PENDING', 'ACTIVE') LIMIT 1",
         (user_id,),
     )
     if existing_reg:
@@ -379,7 +382,7 @@ def register_room_for_user(
 
     room = query_one(
         conn,
-        "SELECT room_id, room_code, rent_price, deposit_amount, max_occupants, current_occupants, status FROM dbo.Rooms WHERE room_id = ? AND deleted_at IS NULL",
+        "SELECT room_id, room_code, rent_price, deposit_amount, max_occupants, current_occupants, status FROM Rooms WHERE room_id = %s AND deleted_at IS NULL",
         (room_id,),
     )
     if not room:
@@ -399,12 +402,12 @@ def register_room_for_user(
     end_m = m % 12 + 1
     end_d = date(end_y, end_m, min(move_in.day, calendar.monthrange(end_y, end_m)[1]))
 
-    admin_row = query_one(conn, "SELECT TOP (1) user_id FROM dbo.Users WHERE role = N'ADMIN' AND deleted_at IS NULL ORDER BY user_id ASC")
+    admin_row = query_one(conn, "SELECT user_id FROM Users WHERE role = 'ADMIN' AND deleted_at IS NULL ORDER BY user_id ASC LIMIT 1")
     if not admin_row:
         raise HTTPException(status_code=500, detail="Không tìm thấy tài khoản Admin để tạo hợp đồng.")
     admin_id = int(admin_row["user_id"])
 
-    u_row = query_one(conn, "SELECT full_name, phone, cccd_masked FROM dbo.Users WHERE user_id = ?", (user_id,))
+    u_row = query_one(conn, "SELECT full_name, phone, cccd_masked FROM Users WHERE user_id = %s", (user_id,))
     cur = conn.cursor()
     contract_code = f"HD-{datetime.now().strftime('%Y%m%d%H%M%S')}"
     terms = (
@@ -414,12 +417,12 @@ def register_room_for_user(
     )
     cur.execute(
         """
-        INSERT INTO dbo.Contracts (
+        INSERT INTO Contracts (
             contract_code, title, contract_type, room_id, registration_id, admin_id, resident_id,
             start_date, end_date, lease_months, monthly_price, deposit_amount, payment_cycle_months, terms_content, status
         )
-        OUTPUT INSERTED.contract_id
-        VALUES (?, ?, N'LEASE', ?, NULL, ?, ?, ?, ?, ?, ?, ?, 1, ?, N'Pending_Approval')
+        VALUES (%s, %s, 'LEASE', %s, NULL, %s, %s, %s, %s, %s, %s, %s, 1, %s, 'Pending_Approval')
+        RETURNING contract_id
         """,
         (
             contract_code,

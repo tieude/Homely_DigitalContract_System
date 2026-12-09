@@ -24,7 +24,8 @@ from contextlib import asynccontextmanager
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
-import pyodbc
+import psycopg2
+from psycopg2.extensions import connection as PgConnection
 from fastapi import FastAPI, HTTPException, status, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, FileResponse
@@ -47,28 +48,11 @@ ROOT_CRT_PATH = CA_KEYS_DIR / "ca_root.crt"
 ROOT_PRIVATE_KEY: Optional[rsa.RSAPrivateKey] = None
 ROOT_CERTIFICATE: Optional[x509.Certificate] = None
 
-def get_db_connection() -> pyodbc.Connection:
-    drivers_to_try = [
-        "ODBC Driver 17 for SQL Server",
-        "ODBC Driver 18 for SQL Server",
-        "SQL Server"
-    ]
-    last_err = None
-    for drv in drivers_to_try:
-        try:
-            extra_flags = ";TrustServerCertificate=yes" if "18" in drv else ""
-            conn_str = (
-                f"Driver={{{drv}}};"
-                f"Server={config.DB_SERVER};"
-                f"Database={config.DB_NAME};"
-                f"Trusted_Connection=yes;{extra_flags}"
-            )
-            conn = pyodbc.connect(conn_str, timeout=5)
-            return conn
-        except Exception as e:
-            last_err = e
-            continue
-    raise RuntimeError(f"Không thể kết nối SQL Server '{config.DB_NAME}' trên '{config.DB_SERVER}': {last_err}")
+def get_db_connection() -> PgConnection:
+    try:
+        return psycopg2.connect(**config.build_conn_kwargs())
+    except Exception as e:
+        raise RuntimeError(f"Không thể kết nối PostgreSQL '{config.DB_NAME}' trên '{config.DB_HOST}:{config.DB_PORT}': {e}")
 
 def log_audit_event(action: str, performed_by: Optional[str], status_str: str, details: Optional[Dict[str, Any]] = None, client_ip: Optional[str] = None):
     try:
@@ -77,11 +61,12 @@ def log_audit_event(action: str, performed_by: Optional[str], status_str: str, d
         detail_json = json.dumps(details, ensure_ascii=False) if details else None
         cur.execute(
             """
-            INSERT INTO dbo.ca_audit_logs (action, performed_by, client_ip, status, details, created_at)
-            VALUES (?, ?, ?, ?, ?, SYSUTCDATETIME())
+            INSERT INTO ca_audit_logs (action, performed_by, client_ip, status, details, created_at)
+            VALUES (%s, %s, %s, %s, %s, NOW())
             """,
             (action, performed_by, client_ip, status_str, detail_json)
         )
+        cur.close()
         conn.commit()
         conn.close()
     except Exception as ex:
@@ -214,15 +199,16 @@ async def lifespan(app: FastAPI):
     print("\n" + "=" * 70)
     print(" [HOMELY THIRD-PARTY DIGITAL CERTIFICATE AUTHORITY SERVER]")
     print(f" Lắng nghe tại:   http://{config.CA_HOST}:{config.CA_PORT}")
-    print(f" Cơ sở dữ liệu:  {config.DB_NAME} (Server: {config.DB_SERVER})")
+    print(f" Cơ sở dữ liệu:  {config.DB_NAME} (Host: {config.DB_HOST}:{config.DB_PORT})")
     print("=" * 70)
     try:
         conn = get_db_connection()
         cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM dbo.ca_identities")
+        cur.execute("SELECT COUNT(*) FROM ca_identities")
         count = cur.fetchone()[0]
+        cur.close()
         conn.close()
-        print(f"[DATABASE CHECK] Kết nối thành công External_CA_DB (Đang có {count} danh tính).")
+        print(f"[DATABASE CHECK] Kết nối thành công {config.DB_NAME} (Đang có {count} danh tính).")
     except Exception as ex:
         print(f"[DATABASE ERROR] Chưa kết nối được Database: {ex}")
 
@@ -346,16 +332,18 @@ async def check_cert_status(cccd: str):
         cur = conn.cursor()
         cur.execute(
             """
-            SELECT TOP 1 c.certificate_id, c.serial_number, c.subject_dn, c.certificate_pem,
-                         c.not_before, c.not_after, c.status, i.role, i.full_name
-            FROM dbo.ca_certificates c
-            INNER JOIN dbo.ca_identities i ON c.cccd = i.cccd
-            WHERE c.cccd = ?
+            SELECT c.certificate_id, c.serial_number, c.subject_dn, c.certificate_pem,
+                   c.not_before, c.not_after, c.status, i.role, i.full_name
+            FROM ca_certificates c
+            INNER JOIN ca_identities i ON c.cccd = i.cccd
+            WHERE c.cccd = %s
             ORDER BY c.certificate_id DESC
+            LIMIT 1
             """,
             (cccd_clean,)
         )
         row = cur.fetchone()
+        cur.close()
         conn.close()
 
         if not row:
@@ -367,8 +355,9 @@ async def check_cert_status(cccd: str):
             }
 
         cert_id, serial, subject_dn, cert_pem, not_before, not_after, status_str, role_str, full_name = row
-        now_dt = datetime.now()
-        is_expired = now_dt > not_after
+        now_dt = datetime.now(timezone.utc)
+        not_after_utc = not_after.replace(tzinfo=timezone.utc) if getattr(not_after, "tzinfo", None) is None else not_after
+        is_expired = now_dt > not_after_utc
         effective_status = "EXPIRED" if is_expired and status_str == "ACTIVE" else status_str
 
         return {
@@ -408,26 +397,29 @@ async def send_otp(req: SendOtpRequest, request: Request):
 
         target_email = req.email.strip() if req.email else None
         if not target_email:
-            cur.execute("SELECT email FROM dbo.ca_identities WHERE cccd = ?", (cccd_clean,))
+            cur.execute("SELECT email FROM ca_identities WHERE cccd = %s", (cccd_clean,))
             row = cur.fetchone()
             if row and row[0]:
                 target_email = row[0]
             else:
+                cur.close()
                 conn.close()
                 raise HTTPException(status_code=400, detail="Không tìm thấy email của CCCD này. Vui lòng truyền tham số 'email'.")
 
         if purpose_clean == "SIGN":
             cur.execute(
                 """
-                SELECT TOP 1 certificate_id, status, not_after 
-                FROM dbo.ca_certificates 
-                WHERE cccd = ? AND status = 'ACTIVE' 
+                SELECT certificate_id, status, not_after
+                FROM ca_certificates
+                WHERE cccd = %s AND status = 'ACTIVE'
                 ORDER BY certificate_id DESC
+                LIMIT 1
                 """,
                 (cccd_clean,)
             )
             cert_row = cur.fetchone()
             if not cert_row:
+                cur.close()
                 conn.close()
                 raise HTTPException(status_code=400, detail="CCCD chưa có chứng thư số hợp lệ (ACTIVE) để thực hiện ký số.")
 
@@ -438,29 +430,30 @@ async def send_otp(req: SendOtpRequest, request: Request):
         if purpose_clean == "REGISTER":
             cur.execute(
                 """
-                IF NOT EXISTS (SELECT 1 FROM dbo.ca_identities WHERE cccd = ?)
-                    INSERT INTO dbo.ca_identities (cccd, full_name, email, role, status)
-                    VALUES (?, ?, ?, 'Resident', 'ACTIVE')
+                INSERT INTO ca_identities (cccd, full_name, email, role, status)
+                VALUES (%s, %s, %s, 'Resident', 'ACTIVE')
+                ON CONFLICT (cccd) DO NOTHING
                 """,
-                (cccd_clean, cccd_clean, cccd_clean, target_email),
+                (cccd_clean, cccd_clean, target_email),
             )
 
         cur.execute(
             """
-            UPDATE dbo.ca_otps
-            SET is_used = 1
-            WHERE cccd = ? AND purpose = ? AND is_used = 0
+            UPDATE ca_otps
+            SET is_used = TRUE
+            WHERE cccd = %s AND purpose = %s AND is_used = FALSE
             """,
             (cccd_clean, purpose_clean)
         )
 
         cur.execute(
             """
-            INSERT INTO dbo.ca_otps (cccd, otp_code, purpose, contract_hash_sha256, email_sent_to, is_used, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?, 0, ?, SYSUTCDATETIME())
+            INSERT INTO ca_otps (cccd, otp_code, purpose, contract_hash_sha256, email_sent_to, is_used, expires_at, created_at)
+            VALUES (%s, %s, %s, %s, %s, FALSE, %s, NOW())
             """,
-            (cccd_clean, otp_code, purpose_clean, contract_hash, target_email, expires_dt.strftime("%Y-%m-%d %H:%M:%S"))
+            (cccd_clean, otp_code, purpose_clean, contract_hash, target_email, expires_dt)
         )
+        cur.close()
         conn.commit()
         conn.close()
 
@@ -516,10 +509,11 @@ async def register_certificate(req: RegisterCertRequest, request: Request):
     try:
         cur.execute(
             """
-            SELECT TOP 1 otp_id, expires_at, is_used
-            FROM dbo.ca_otps
-            WHERE cccd = ? AND otp_code = ? AND purpose = 'REGISTER'
+            SELECT otp_id, expires_at, is_used
+            FROM ca_otps
+            WHERE cccd = %s AND otp_code = %s AND purpose = 'REGISTER'
             ORDER BY otp_id DESC
+            LIMIT 1
             """,
             (cccd_clean, otp_clean)
         )
@@ -537,7 +531,7 @@ async def register_certificate(req: RegisterCertRequest, request: Request):
             raise HTTPException(status_code=400, detail="Mã OTP đã hết hạn (hiệu lực 5 phút). Vui lòng gửi lại OTP mới.")
 
         cur.execute(
-            "UPDATE dbo.ca_otps SET is_used = 1, used_at = SYSUTCDATETIME() WHERE otp_id = ?",
+            "UPDATE ca_otps SET is_used = TRUE, used_at = NOW() WHERE otp_id = %s",
             (otp_id,)
         )
 
@@ -602,47 +596,46 @@ async def register_certificate(req: RegisterCertRequest, request: Request):
         pin_hash = hashlib.sha256(pin_clean.encode("utf-8")).hexdigest()
         cur.execute(
             """
-            IF EXISTS (SELECT 1 FROM dbo.ca_identities WHERE cccd = ?)
-            BEGIN
-                UPDATE dbo.ca_identities
-                SET full_name = ?, email = ?, phone = ?, role = ?, pin_hash = ?, status = 'ACTIVE', updated_at = SYSUTCDATETIME()
-                WHERE cccd = ?
-            END
-            ELSE
-            BEGIN
-                INSERT INTO dbo.ca_identities (cccd, full_name, email, phone, role, pin_hash, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', SYSUTCDATETIME(), SYSUTCDATETIME())
-            END
+            INSERT INTO ca_identities (cccd, full_name, email, phone, role, pin_hash, status, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, 'ACTIVE', NOW(), NOW())
+            ON CONFLICT (cccd) DO UPDATE SET
+                full_name = EXCLUDED.full_name,
+                email = EXCLUDED.email,
+                phone = EXCLUDED.phone,
+                role = EXCLUDED.role,
+                pin_hash = EXCLUDED.pin_hash,
+                status = 'ACTIVE',
+                updated_at = NOW()
             """,
-            (cccd_clean, full_name_clean, email_clean, req.phone, role_clean, pin_hash, cccd_clean,
-             cccd_clean, full_name_clean, email_clean, req.phone, role_clean, pin_hash)
+            (cccd_clean, full_name_clean, email_clean, req.phone, role_clean, pin_hash)
         )
 
         cur.execute(
             """
-            UPDATE dbo.ca_certificates
-            SET status = 'REVOKED', revoked_at = SYSUTCDATETIME(), revocation_reason = N'Cấp mới chứng thư số thay thế'
-            WHERE cccd = ? AND status = 'ACTIVE'
+            UPDATE ca_certificates
+            SET status = 'REVOKED', revoked_at = NOW(), revocation_reason = 'Cấp mới chứng thư số thay thế'
+            WHERE cccd = %s AND status = 'ACTIVE'
             """,
             (cccd_clean,)
         )
 
         cur.execute(
             """
-            INSERT INTO dbo.ca_certificates (
+            INSERT INTO ca_certificates (
                 cccd, serial_number, subject_dn, issuer_dn, public_key_pem,
                 encrypted_private_key_pem, certificate_pem, not_before, not_after, status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', SYSUTCDATETIME())
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE', NOW())
             """,
             (
                 cccd_clean, cert_serial_hex, subject_dn.rfc4514_string(),
                 ROOT_CERTIFICATE.subject.rfc4514_string(), public_key_pem,
                 encrypted_private_key_pem, user_cert_pem,
-                not_before.strftime("%Y-%m-%d %H:%M:%S"), not_after.strftime("%Y-%m-%d %H:%M:%S")
+                not_before, not_after
             )
         )
 
+        cur.close()
         conn.commit()
         conn.close()
 
@@ -703,11 +696,12 @@ async def sign_hash(req: SignHashRequest, request: Request):
     try:
         cur.execute(
             """
-            SELECT TOP 1 c.certificate_id, c.serial_number, c.encrypted_private_key_pem, c.certificate_pem, c.not_after, c.status, i.full_name
-            FROM dbo.ca_certificates c
-            LEFT JOIN dbo.ca_identities i ON c.cccd = i.cccd
-            WHERE c.cccd = ? AND c.status = 'ACTIVE'
+            SELECT c.certificate_id, c.serial_number, c.encrypted_private_key_pem, c.certificate_pem, c.not_after, c.status, i.full_name
+            FROM ca_certificates c
+            LEFT JOIN ca_identities i ON c.cccd = i.cccd
+            WHERE c.cccd = %s AND c.status = 'ACTIVE'
             ORDER BY c.certificate_id DESC
+            LIMIT 1
             """,
             (cccd_clean,)
         )
@@ -717,15 +711,16 @@ async def sign_hash(req: SignHashRequest, request: Request):
 
         cert_id, cert_serial, enc_priv_pem, cert_pem, not_after, cert_status, signer_name = cert_row
         
-        if datetime.now() > (not_after.replace(tzinfo=None) if getattr(not_after, "tzinfo", None) else not_after):
+        if datetime.now(timezone.utc) > (not_after.replace(tzinfo=timezone.utc) if getattr(not_after, "tzinfo", None) is None else not_after):
             raise HTTPException(status_code=400, detail="Chứng thư số đã hết hạn sử dụng. Vui lòng đăng ký cấp mới.")
 
         cur.execute(
             """
-            SELECT TOP 1 otp_id, expires_at, is_used
-            FROM dbo.ca_otps
-            WHERE cccd = ? AND otp_code = ? AND purpose = 'SIGN' AND LOWER(contract_hash_sha256) = ?
+            SELECT otp_id, expires_at, is_used
+            FROM ca_otps
+            WHERE cccd = %s AND otp_code = %s AND purpose = 'SIGN' AND LOWER(contract_hash_sha256) = %s
             ORDER BY otp_id DESC
+            LIMIT 1
             """,
             (cccd_clean, otp_clean, contract_hash)
         )
@@ -766,19 +761,20 @@ async def sign_hash(req: SignHashRequest, request: Request):
             gc.collect()
 
         cur.execute(
-            "UPDATE dbo.ca_otps SET is_used = 1, used_at = SYSUTCDATETIME() WHERE otp_id = ?",
+            "UPDATE ca_otps SET is_used = TRUE, used_at = NOW() WHERE otp_id = %s",
             (otp_id,)
         )
 
         client_ip = request.client.host if request.client else None
         cur.execute(
             """
-            INSERT INTO dbo.ca_signature_logs (cccd, certificate_id, contract_hash_sha256, signature_base64, client_ip, signed_at, status)
-            VALUES (?, ?, ?, ?, ?, SYSUTCDATETIME(), 'SUCCESS')
+            INSERT INTO ca_signature_logs (cccd, certificate_id, contract_hash_sha256, signature_base64, client_ip, signed_at, status)
+            VALUES (%s, %s, %s, %s, %s, NOW(), 'SUCCESS')
             """,
             (cccd_clean, cert_id, contract_hash, signature_base64, client_ip)
         )
 
+        cur.close()
         conn.commit()
         conn.close()
 
@@ -866,10 +862,11 @@ def verify_party_signature(
             conn = get_db_connection()
             cur = conn.cursor()
             cur.execute(
-                "SELECT status, revocation_reason FROM dbo.ca_certificates WHERE serial_number = ?",
+                "SELECT status, revocation_reason FROM ca_certificates WHERE serial_number = %s",
                 (result["serial_number"],)
             )
             db_row = cur.fetchone()
+            cur.close()
             conn.close()
 
             if db_row:
@@ -1067,13 +1064,14 @@ async def revoke_certificate(req: RevokeCertRequest, request: Request):
         cur = conn.cursor()
         cur.execute(
             """
-            UPDATE dbo.ca_certificates
-            SET status = 'REVOKED', revoked_at = SYSUTCDATETIME(), revocation_reason = ?
-            WHERE cccd = ? AND serial_number = ? AND status = 'ACTIVE'
+            UPDATE ca_certificates
+            SET status = 'REVOKED', revoked_at = NOW(), revocation_reason = %s
+            WHERE cccd = %s AND serial_number = %s AND status = 'ACTIVE'
             """,
             (req.reason, req.cccd.strip(), req.serial_number.strip())
         )
         rows_affected = cur.rowcount
+        cur.close()
         conn.commit()
         conn.close()
 
@@ -1103,13 +1101,16 @@ async def get_audit_logs(limit: int = 50):
         conn = get_db_connection()
         cur = conn.cursor()
         cur.execute(
-            f"""
-            SELECT TOP {min(limit, 200)} audit_id, action, performed_by, client_ip, status, details, created_at
-            FROM dbo.ca_audit_logs
-            ORDER BY audit_id DESC
             """
+            SELECT audit_id, action, performed_by, client_ip, status, details, created_at
+            FROM ca_audit_logs
+            ORDER BY audit_id DESC
+            LIMIT %s
+            """,
+            (min(limit, 200),),
         )
         rows = cur.fetchall()
+        cur.close()
         conn.close()
 
         logs = []
@@ -1120,7 +1121,7 @@ async def get_audit_logs(limit: int = 50):
                 "performed_by": r[2],
                 "client_ip": r[3],
                 "status": r[4],
-                "details": json.loads(r[5]) if r[5] else None,
+                "details": json.loads(r[5]) if isinstance(r[5], str) else r[5],
                 "created_at": r[6].isoformat() if hasattr(r[6], "isoformat") else str(r[6])
             })
 

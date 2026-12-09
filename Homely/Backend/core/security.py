@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
-import pyodbc
+from psycopg2.extensions import connection as PgConnection
 
 from core.config import settings
 from core.database import execute, get_db, query_one
@@ -106,7 +106,7 @@ def decode_jwt_token(token: str, expected_type: str = "access") -> dict[str, Any
 
 
 def store_refresh_token(
-    conn: pyodbc.Connection,
+    conn: PgConnection,
     user_id: int,
     jti: str,
     refresh_token: str,
@@ -117,33 +117,34 @@ def store_refresh_token(
     execute(
         conn,
         """
-        INSERT INTO dbo.UserRefreshTokens (user_id, jti, refresh_token_hash, device_info, ip_address, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO UserRefreshTokens (user_id, jti, refresh_token_hash, device_info, ip_address, expires_at)
+        VALUES (%s, %s, %s, %s, %s, %s)
         """,
         (user_id, jti, hash_token(refresh_token), device_info, ip_address, expires_at),
         commit=True,
     )
 
 
-def revoke_access_token(conn: pyodbc.Connection, jti: str, user_id: int, expires_at: datetime) -> None:
+def revoke_access_token(conn: PgConnection, jti: str, user_id: int, expires_at: datetime) -> None:
     execute(
         conn,
         """
-        IF NOT EXISTS (SELECT 1 FROM dbo.RevokedAccessTokens WHERE jti = ?)
-            INSERT INTO dbo.RevokedAccessTokens (jti, user_id, expires_at) VALUES (?, ?, ?)
+        INSERT INTO RevokedAccessTokens (jti, user_id, expires_at)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (jti) DO NOTHING
         """,
-        (jti, jti, user_id, expires_at),
+        (jti, user_id, expires_at),
         commit=True,
     )
 
 
-def revoke_all_refresh_tokens(conn: pyodbc.Connection, user_id: int) -> None:
+def revoke_all_refresh_tokens(conn: PgConnection, user_id: int) -> None:
     execute(
         conn,
         """
-        UPDATE dbo.UserRefreshTokens
-        SET revoked_at = SYSDATETIMEOFFSET()
-        WHERE user_id = ? AND revoked_at IS NULL
+        UPDATE UserRefreshTokens
+        SET revoked_at = NOW()
+        WHERE user_id = %s AND revoked_at IS NULL
         """,
         (user_id,),
         commit=True,
@@ -152,7 +153,7 @@ def revoke_all_refresh_tokens(conn: pyodbc.Connection, user_id: int) -> None:
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ) -> dict[str, Any]:
     if not credentials or not credentials.credentials:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Thiếu Authorization Bearer token.")
@@ -161,7 +162,7 @@ def get_current_user(
     jti = str(payload["jti"])
     user_id = int(payload["sub"])
 
-    revoked = query_one(conn, "SELECT jti FROM dbo.RevokedAccessTokens WHERE jti = ?", (jti,))
+    revoked = query_one(conn, "SELECT jti FROM RevokedAccessTokens WHERE jti = %s", (jti,))
     if revoked:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Phiên đăng nhập đã bị thu hồi.")
 
@@ -171,8 +172,8 @@ def get_current_user(
         SELECT user_id, username, email, role, full_name, phone, cccd_masked,
                date_of_birth, gender, address, avatar_url, certificate_serial,
                is_active, status, last_login_at, created_at
-        FROM dbo.Users
-        WHERE user_id = ? AND deleted_at IS NULL
+        FROM Users
+        WHERE user_id = %s AND deleted_at IS NULL
         """,
         (user_id,),
     )

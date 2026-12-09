@@ -40,7 +40,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 import httpx
 from pydantic import BaseModel, Field
-import pyodbc
+from psycopg2.extensions import connection as PgConnection
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -147,18 +147,18 @@ class ResolveContractRequest(BaseModel):
 # ============================================================================
 # Helpers
 # ============================================================================
-def _log_audit(conn: pyodbc.Connection, user_id: int | None, action: str, contract_id: int | None, details: dict | None = None) -> None:
+def _log_audit(conn: PgConnection, user_id: int | None, action: str, contract_id: int | None, details: dict | None = None) -> None:
     det_json = json.dumps(details, ensure_ascii=False) if details else None
     execute(
         conn,
-        "INSERT INTO dbo.AuditLogs (user_id, action, entity_type, entity_id, details) VALUES (?, ?, N'CONTRACT', ?, ?)",
+        "INSERT INTO AuditLogs (user_id, action, entity_type, entity_id, details) VALUES (%s, %s, 'CONTRACT', %s, %s)",
         (user_id, action, contract_id, det_json),
         commit=True,
     )
 
 
 def _log_signature(
-    conn: pyodbc.Connection,
+    conn: PgConnection,
     contract_id: int,
     user_id: int | None,
     signer_role: str,
@@ -174,11 +174,11 @@ def _log_signature(
     execute(
         conn,
         """
-        INSERT INTO dbo.ContractSignatureLogs (
+        INSERT INTO ContractSignatureLogs (
             contract_id, user_id, signer_role, signer_name, signer_email,
             cert_serial, ca_issuer, action, contract_hash, is_valid, details
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (contract_id, user_id, signer_role, signer_name, signer_email, cert_serial, ca_issuer, action, contract_hash, is_valid, details),
         commit=True,
@@ -217,42 +217,43 @@ def _parse_date(raw: str, label: str) -> date:
         raise HTTPException(status_code=400, detail=f"{label} không hợp lệ (định dạng YYYY-MM-DD).")
 
 
-def expire_overdue_contracts(conn: pyodbc.Connection) -> int:
+def expire_overdue_contracts(conn: PgConnection) -> int:
     """Chuyển các hợp đồng đã hết hạn sang Expired và trả lại chỗ trống cho phòng."""
     cur = conn.cursor()
     cur.execute(
         """
         SELECT contract_id, room_id, resident_id, registration_id
-        FROM dbo.Contracts
-        WHERE status IN (N'HieuLuc', N'Completed', N'Active', N'Expiring_Soon')
-          AND end_date < CAST(GETDATE() AS DATE)
+        FROM Contracts
+        WHERE status IN ('HieuLuc', 'Completed', 'Active', 'Expiring_Soon')
+          AND end_date < CURRENT_DATE
         """
     )
     overdue_rows = cur.fetchall()
     if not overdue_rows:
+        cur.close()
         return 0
 
     affected_rooms: set[int] = set()
     for cid, rid, res_id, reg_id in overdue_rows:
         cur.execute(
-            "UPDATE dbo.Contracts SET status = N'HetHan', updated_at = SYSDATETIMEOFFSET() WHERE contract_id = ?",
+            "UPDATE Contracts SET status = 'HetHan', updated_at = NOW() WHERE contract_id = %s",
             (cid,),
         )
         if reg_id:
             cur.execute(
                 """
-                UPDATE dbo.RoomRegistrations
-                SET status = N'ENDED', move_out_date = CAST(GETDATE() AS DATE), updated_at = SYSDATETIMEOFFSET()
-                WHERE registration_id = ? AND status IN (N'PENDING', N'ACTIVE')
+                UPDATE RoomRegistrations
+                SET status = 'ENDED', move_out_date = CURRENT_DATE, updated_at = NOW()
+                WHERE registration_id = %s AND status IN ('PENDING', 'ACTIVE')
                 """,
                 (reg_id,),
             )
         else:
             cur.execute(
                 """
-                UPDATE dbo.RoomRegistrations
-                SET status = N'ENDED', move_out_date = CAST(GETDATE() AS DATE), updated_at = SYSDATETIMEOFFSET()
-                WHERE room_id = ? AND user_id = ? AND status IN (N'PENDING', N'ACTIVE')
+                UPDATE RoomRegistrations
+                SET status = 'ENDED', move_out_date = CURRENT_DATE, updated_at = NOW()
+                WHERE room_id = %s AND user_id = %s AND status IN ('PENDING', 'ACTIVE')
                 """,
                 (rid, res_id),
             )
@@ -261,44 +262,46 @@ def expire_overdue_contracts(conn: pyodbc.Connection) -> int:
     for rid in affected_rooms:
         cur.execute(
             """
-            SELECT COUNT(*) FROM dbo.Contracts
-            WHERE room_id = ? AND status IN (N'HieuLuc', N'Completed', N'Active', N'Expiring_Soon')
+            SELECT COUNT(*) FROM Contracts
+            WHERE room_id = %s AND status IN ('HieuLuc', 'Completed', 'Active', 'Expiring_Soon')
             """,
             (rid,),
         )
         active_cnt = int(cur.fetchone()[0] or 0)
         cur.execute(
             """
-            UPDATE dbo.Rooms
-            SET current_occupants = ?,
+            UPDATE Rooms
+            SET current_occupants = %s,
                 status = CASE
-                    WHEN status = N'MAINTENANCE' THEN N'MAINTENANCE'
-                    WHEN ? >= max_occupants THEN N'REGISTERED'
-                    ELSE N'AVAILABLE'
+                    WHEN status = 'MAINTENANCE' THEN 'MAINTENANCE'
+                    WHEN %s >= max_occupants THEN 'REGISTERED'
+                    ELSE 'AVAILABLE'
                 END,
-                updated_at = SYSDATETIMEOFFSET()
-            WHERE room_id = ?
+                updated_at = NOW()
+            WHERE room_id = %s
             """,
             (active_cnt, active_cnt, rid),
         )
+    cur.close()
     conn.commit()
     return len(overdue_rows)
 
 
 def _check_resident_has_other_contract(
-    conn: pyodbc.Connection, resident_id: int, exclude_contract_id: int | None = None
+    conn: PgConnection, resident_id: int, exclude_contract_id: int | None = None
 ) -> None:
     """Chặn mỗi cư dân chỉ được thuê 1 phòng (trả về HTTP 409 nếu đã có hợp đồng chờ hoặc đang hiệu lực)."""
     sql = """
-        SELECT TOP (1) contract_id, contract_code, status
-        FROM dbo.Contracts
-        WHERE resident_id = ?
-          AND status IN (N'Draft', N'Pending_User_Sign', N'ChoUserKy', N'HieuLuc')
+        SELECT contract_id, contract_code, status
+        FROM Contracts
+        WHERE resident_id = %s
+          AND status IN ('Draft', 'Pending_User_Sign', 'ChoUserKy', 'HieuLuc')
     """
     params: list = [resident_id]
     if exclude_contract_id is not None:
-        sql += " AND contract_id <> ?"
+        sql += " AND contract_id <> %s"
         params.append(exclude_contract_id)
+    sql += " LIMIT 1"
     existing = query_one(conn, sql, tuple(params))
     if existing:
         raise HTTPException(
@@ -308,7 +311,7 @@ def _check_resident_has_other_contract(
 
 
 def _activate_contract_and_generate_invoice(
-    conn: pyodbc.Connection, detail: dict, actor_user_id: int
+    conn: PgConnection, detail: dict, actor_user_id: int
 ) -> str:
     """Kích hoạt hợp đồng, cập nhật chỗ ở của phòng và tự động sinh hóa đơn trọn gói trong 1 transaction."""
     cur = conn.cursor()
@@ -326,56 +329,56 @@ def _activate_contract_and_generate_invoice(
 
     # 1. Đảm bảo RoomRegistrations ACTIVE
     cur.execute(
-        "SELECT TOP (1) registration_id FROM dbo.RoomRegistrations WHERE room_id = ? AND user_id = ? AND status IN (N'PENDING', N'ACTIVE') ORDER BY registration_id DESC",
+        "SELECT registration_id FROM RoomRegistrations WHERE room_id = %s AND user_id = %s AND status IN ('PENDING', 'ACTIVE') ORDER BY registration_id DESC LIMIT 1",
         (room_id, resident_id),
     )
     reg_row = cur.fetchone()
     if reg_row:
         reg_id = int(reg_row[0])
         cur.execute(
-            "UPDATE dbo.RoomRegistrations SET status = N'ACTIVE', lease_months = ?, updated_at = SYSDATETIMEOFFSET() WHERE registration_id = ?",
+            "UPDATE RoomRegistrations SET status = 'ACTIVE', lease_months = %s, updated_at = NOW() WHERE registration_id = %s",
             (lease_months, reg_id),
         )
     else:
         cur.execute(
-            "SELECT full_name, phone, cccd_masked FROM dbo.Users WHERE user_id = ?",
+            "SELECT full_name, phone, cccd_masked FROM Users WHERE user_id = %s",
             (resident_id,),
         )
         u_row = cur.fetchone()
         cur.execute(
             """
-            INSERT INTO dbo.RoomRegistrations (room_id, user_id, full_name, phone, cccd_masked, move_in_date, lease_months, status)
-            OUTPUT INSERTED.registration_id
-            VALUES (?, ?, ?, ?, ?, ?, ?, N'ACTIVE')
+            INSERT INTO RoomRegistrations (room_id, user_id, full_name, phone, cccd_masked, move_in_date, lease_months, status)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'ACTIVE')
+            RETURNING registration_id
             """,
             (room_id, resident_id, u_row[0] if u_row else "Cư dân", u_row[1] if u_row else None, u_row[2] if u_row else None, start_d, lease_months),
         )
         reg_id = int(cur.fetchone()[0])
 
-    cur.execute("UPDATE dbo.Contracts SET registration_id = ? WHERE contract_id = ?", (reg_id, contract_id))
+    cur.execute("UPDATE Contracts SET registration_id = %s WHERE contract_id = %s", (reg_id, contract_id))
 
     # 2. Tăng SoNguoiHienTai & cập nhật trạng thái phòng
     cur.execute(
         """
-        UPDATE dbo.Rooms
+        UPDATE Rooms
         SET current_occupants = current_occupants + 1,
-            status = CASE WHEN current_occupants + 1 >= max_occupants THEN N'REGISTERED' ELSE N'AVAILABLE' END,
-            updated_at = SYSDATETIMEOFFSET()
-        WHERE room_id = ?
+            status = CASE WHEN current_occupants + 1 >= max_occupants THEN 'REGISTERED' ELSE 'AVAILABLE' END,
+            updated_at = NOW()
+        WHERE room_id = %s
         """,
         (room_id,),
     )
 
     # 3. Đảm bảo BillingCycle tồn tại cho tháng bắt đầu hợp đồng
     billing_month = start_d.replace(day=1)
-    cur.execute("SELECT billing_cycle_id FROM dbo.BillingCycles WHERE billing_month = ?", (billing_month,))
+    cur.execute("SELECT billing_cycle_id FROM BillingCycles WHERE billing_month = %s", (billing_month,))
     bc_row = cur.fetchone()
     if bc_row:
         cycle_id = int(bc_row[0])
     else:
         due_d = billing_month + timedelta(days=14)
         cur.execute(
-            "INSERT INTO dbo.BillingCycles (billing_month, due_date, status) OUTPUT INSERTED.billing_cycle_id VALUES (?, ?, N'OPEN')",
+            "INSERT INTO BillingCycles (billing_month, due_date, status) VALUES (%s, %s, 'OPEN') RETURNING billing_cycle_id",
             (billing_month, due_d),
         )
         cycle_id = int(cur.fetchone()[0])
@@ -388,23 +391,24 @@ def _activate_contract_and_generate_invoice(
     inv_note = f"Tiền thuê phòng {room_code} ({lease_months} tháng) theo hợp đồng {contract_code}"
     cur.execute(
         """
-        INSERT INTO dbo.Invoices (
+        INSERT INTO Invoices (
             invoice_code, room_id, registration_id, user_id, billing_cycle_id,
             invoice_type, status, total_amount, paid_amount, is_demo, due_date, note, created_by
         )
-        OUTPUT INSERTED.invoice_id
-        VALUES (?, ?, ?, ?, ?, N'MONTHLY', N'UNPAID', ?, 0, 0, ?, ?, ?)
+        VALUES (%s, %s, %s, %s, %s, 'MONTHLY', 'UNPAID', %s, 0, FALSE, %s, %s, %s)
+        RETURNING invoice_id
         """,
         (inv_code, room_id, reg_id, resident_id, cycle_id, total_amount, inv_due, inv_note, actor_user_id),
     )
     inv_id = int(cur.fetchone()[0])
     cur.execute(
         """
-        INSERT INTO dbo.InvoiceItems (invoice_id, fee_type, description, quantity, quantity_label, unit_price, unit)
-        VALUES (?, N'RENT', ?, ?, ?, ?, N'tháng')
+        INSERT INTO InvoiceItems (invoice_id, fee_type, description, quantity, quantity_label, unit_price, unit)
+        VALUES (%s, 'RENT', %s, %s, %s, %s, 'tháng')
         """,
         (inv_id, f"Tiền thuê phòng {room_code} ({lease_months} tháng)", float(lease_months), f"{lease_months} tháng", monthly_price),
     )
+    cur.close()
     return inv_code
 
 
@@ -435,12 +439,12 @@ _CONTRACT_SELECT = """
            c.resident_signature_base64, c.resident_certificate_pem, c.resident_cert_serial, c.resident_signer_name, c.resident_signed_at,
            c.ca_issuer, c.is_verified, c.verified_at, c.file_path, c.pdf_url,
            c.liquidation_reason, c.liquidated_at, c.created_at, c.updated_at
-    FROM dbo.Contracts c
-    JOIN dbo.Rooms r ON r.room_id = c.room_id
-    JOIN dbo.Users u_ad ON u_ad.user_id = c.admin_id
-    LEFT JOIN dbo.UserProfiles p_ad ON p_ad.user_id = u_ad.user_id
-    JOIN dbo.Users u_res ON u_res.user_id = c.resident_id
-    LEFT JOIN dbo.UserProfiles p_res ON p_res.user_id = u_res.user_id
+    FROM Contracts c
+    JOIN Rooms r ON r.room_id = c.room_id
+    JOIN Users u_ad ON u_ad.user_id = c.admin_id
+    LEFT JOIN UserProfiles p_ad ON p_ad.user_id = u_ad.user_id
+    JOIN Users u_res ON u_res.user_id = c.resident_id
+    LEFT JOIN UserProfiles p_res ON p_res.user_id = u_res.user_id
 """
 
 
@@ -453,17 +457,17 @@ def _build_contract_where(
     where = ["1=1"]
     params: list = []
     if str(current_user["role"]).upper() != "ADMIN":
-        where.append("c.resident_id = ?")
+        where.append("c.resident_id = %s")
         params.append(int(current_user["user_id"]))
     if status_filter and status_filter.strip() and status_filter.upper() != "ALL":
-        where.append("c.status = ?")
+        where.append("c.status = %s")
         params.append(status_filter.strip())
     if room_id is not None:
-        where.append("c.room_id = ?")
+        where.append("c.room_id = %s")
         params.append(room_id)
     if search and search.strip():
         s = f"%{search.strip()}%"
-        where.append("(c.contract_code LIKE ? OR c.title LIKE ? OR r.room_code LIKE ? OR u_res.full_name LIKE ?)")
+        where.append("(c.contract_code ILIKE %s OR c.title ILIKE %s OR r.room_code ILIKE %s OR u_res.full_name ILIKE %s)")
         params.extend([s, s, s, s])
     return where, params
 
@@ -515,13 +519,13 @@ def get_contracts_summary(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=1000),
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     expire_overdue_contracts(conn)
     scope_where = "1=1"
     scope_params: tuple = ()
     if str(current_user["role"]).upper() != "ADMIN":
-        scope_where = "resident_id = ?"
+        scope_where = "resident_id = %s"
         scope_params = (int(current_user["user_id"]),)
 
     kpi_row = query_one(
@@ -529,12 +533,12 @@ def get_contracts_summary(
         f"""
         SELECT
             COUNT(*) AS total_contracts,
-            SUM(CASE WHEN status IN (N'Draft', N'Pending_User_Sign', N'ChoUserKy') THEN 1 ELSE 0 END) AS pending_sign_count,
-            SUM(CASE WHEN status = N'HieuLuc' THEN 1 ELSE 0 END) AS active_count,
-            SUM(CASE WHEN status IN (N'HetHan', N'ChamDutTruocThoiHan')
-                      OR (status = N'HieuLuc' AND DATEDIFF(DAY, CAST(GETDATE() AS DATE), end_date) <= 30)
+            SUM(CASE WHEN status IN ('Draft', 'Pending_User_Sign', 'ChoUserKy') THEN 1 ELSE 0 END) AS pending_sign_count,
+            SUM(CASE WHEN status = 'HieuLuc' THEN 1 ELSE 0 END) AS active_count,
+            SUM(CASE WHEN status IN ('HetHan', 'ChamDutTruocThoiHan')
+                      OR (status = 'HieuLuc' AND (end_date - CURRENT_DATE) <= 30)
                  THEN 1 ELSE 0 END) AS expiring_or_ended_count
-        FROM dbo.Contracts
+        FROM Contracts
         WHERE {scope_where}
         """,
         scope_params,
@@ -546,9 +550,9 @@ def get_contracts_summary(
         conn,
         f"""
         SELECT COUNT(*) AS cnt
-        FROM dbo.Contracts c
-        JOIN dbo.Rooms r ON r.room_id = c.room_id
-        JOIN dbo.Users u_res ON u_res.user_id = c.resident_id
+        FROM Contracts c
+        JOIN Rooms r ON r.room_id = c.room_id
+        JOIN Users u_res ON u_res.user_id = c.resident_id
         WHERE {where_sql}
         """,
         tuple(params),
@@ -561,7 +565,7 @@ def get_contracts_summary(
         {_CONTRACT_SELECT}
         WHERE {where_sql}
         ORDER BY c.contract_id DESC
-        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+        OFFSET %s LIMIT %s
         """,
         tuple(params + [offset, page_size]),
     )
@@ -588,13 +592,13 @@ def list_contracts(
     page: int | None = Query(None, ge=1),
     page_size: int = Query(50, ge=1, le=1000),
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     expire_overdue_contracts(conn)
     where, params = _build_contract_where(current_user, status_filter, room_id, search)
     paging_sql = ""
     if page is not None:
-        paging_sql = " OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+        paging_sql = " OFFSET %s LIMIT %s"
         params.extend([(page - 1) * page_size, page_size])
 
     items = query_all(
@@ -614,9 +618,9 @@ def list_contracts(
 def get_contract_detail(
     contract_id: int,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    row = query_one(conn, f"{_CONTRACT_SELECT} WHERE c.contract_id = ?", (contract_id,))
+    row = query_one(conn, f"{_CONTRACT_SELECT} WHERE c.contract_id = %s", (contract_id,))
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy hợp đồng.")
     if str(current_user["role"]).upper() != "ADMIN" and int(row["resident_id"]) != int(current_user["user_id"]):
@@ -628,8 +632,8 @@ def get_contract_detail(
         """
         SELECT log_id, contract_id, user_id, signer_role, signer_name, signer_email,
                cert_serial, ca_issuer, action, contract_hash, is_valid, details, signed_at
-        FROM dbo.ContractSignatureLogs
-        WHERE contract_id = ?
+        FROM ContractSignatureLogs
+        WHERE contract_id = %s
         ORDER BY log_id DESC
         """,
         (contract_id,),
@@ -639,9 +643,9 @@ def get_contract_detail(
         """
         SELECT cr.request_id, cr.contract_id, cr.requester_id, u.full_name AS requester_name,
                cr.request_type, cr.request_notes, cr.admin_response, cr.status, cr.created_at, cr.resolved_at
-        FROM dbo.ContractRequests cr
-        JOIN dbo.Users u ON u.user_id = cr.requester_id
-        WHERE cr.contract_id = ?
+        FROM ContractRequests cr
+        JOIN Users u ON u.user_id = cr.requester_id
+        WHERE cr.contract_id = %s
         ORDER BY cr.request_id DESC
         """,
         (contract_id,),
@@ -654,19 +658,19 @@ def get_contract_detail(
 def create_contract(
     payload: CreateContractRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     s_date = _parse_date(payload.start_date, "Ngày bắt đầu")
     e_date = _parse_date(payload.end_date, "Ngày kết thúc")
     if e_date <= s_date:
         raise HTTPException(status_code=400, detail="Ngày kết thúc phải sau ngày bắt đầu.")
 
-    room_row = query_one(conn, "SELECT room_id, max_occupants, current_occupants, status FROM dbo.Rooms WHERE room_id = ? AND deleted_at IS NULL", (payload.room_id,))
+    room_row = query_one(conn, "SELECT room_id, max_occupants, current_occupants, status FROM Rooms WHERE room_id = %s AND deleted_at IS NULL", (payload.room_id,))
     if not room_row:
         raise HTTPException(status_code=404, detail="Không tìm thấy căn hộ.")
     if room_row["status"] == "MAINTENANCE" or int(room_row["current_occupants"]) >= int(room_row["max_occupants"]):
         raise HTTPException(status_code=409, detail="Phòng đã đủ số người tối đa hoặc đang bảo trì.")
-    if not query_one(conn, "SELECT user_id FROM dbo.Users WHERE user_id = ? AND deleted_at IS NULL", (payload.resident_id,)):
+    if not query_one(conn, "SELECT user_id FROM Users WHERE user_id = %s AND deleted_at IS NULL", (payload.resident_id,)):
         raise HTTPException(status_code=404, detail="Không tìm thấy cư dân.")
     _check_resident_has_other_contract(conn, payload.resident_id)
 
@@ -674,12 +678,12 @@ def create_contract(
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.Contracts (
+        INSERT INTO Contracts (
             contract_code, title, contract_type, room_id, admin_id, resident_id,
             start_date, end_date, lease_months, monthly_price, deposit_amount, payment_cycle_months, terms_content, status
         )
-        OUTPUT INSERTED.contract_id
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, N'Draft')
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'Draft')
+        RETURNING contract_id
         """,
         (
             code,
@@ -701,12 +705,13 @@ def create_contract(
     if payload.request_id:
         cur.execute(
             """
-            UPDATE dbo.ContractRequests
-            SET contract_id = ?, status = N'DaChapNhan', handled_by = ?, resolved_at = SYSDATETIMEOFFSET()
-            WHERE request_id = ?
+            UPDATE ContractRequests
+            SET contract_id = %s, status = 'DaChapNhan', handled_by = %s, resolved_at = NOW()
+            WHERE request_id = %s
             """,
             (cid, int(admin_user["user_id"]), payload.request_id),
         )
+    cur.close()
     conn.commit()
     _log_audit(conn, int(admin_user["user_id"]), "CONTRACT_CREATE", cid, {"contract_code": code})
     return get_contract_detail(cid, admin_user, conn)
@@ -717,9 +722,9 @@ def update_contract(
     contract_id: int,
     payload: UpdateContractRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    existing = query_one(conn, "SELECT status, start_date, end_date FROM dbo.Contracts WHERE contract_id = ?", (contract_id,))
+    existing = query_one(conn, "SELECT status, start_date, end_date FROM Contracts WHERE contract_id = %s", (contract_id,))
     if not existing:
         raise HTTPException(status_code=404, detail="Không tìm thấy hợp đồng.")
     if existing["status"] != "Draft":
@@ -735,18 +740,18 @@ def update_contract(
     for field in ("title", "room_id", "resident_id", "monthly_price", "deposit_amount", "payment_cycle_months", "terms_content"):
         val = getattr(payload, field)
         if val is not None:
-            updates.append(f"{field} = ?")
+            updates.append(f"{field} = %s")
             params.append(val.strip() if isinstance(val, str) else val)
     if payload.start_date is not None:
-        updates.append("start_date = ?")
+        updates.append("start_date = %s")
         params.append(s_date)
     if payload.end_date is not None:
-        updates.append("end_date = ?")
+        updates.append("end_date = %s")
         params.append(e_date)
     if updates:
-        updates.append("updated_at = SYSDATETIMEOFFSET()")
+        updates.append("updated_at = NOW()")
         params.append(contract_id)
-        execute(conn, f"UPDATE dbo.Contracts SET {', '.join(updates)} WHERE contract_id = ?", tuple(params), commit=True)
+        execute(conn, f"UPDATE Contracts SET {', '.join(updates)} WHERE contract_id = %s", tuple(params), commit=True)
         _log_audit(conn, int(admin_user["user_id"]), "CONTRACT_UPDATE", contract_id)
     return get_contract_detail(contract_id, admin_user, conn)
 
@@ -755,14 +760,14 @@ def update_contract(
 def delete_contract(
     contract_id: int,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    existing = query_one(conn, "SELECT status FROM dbo.Contracts WHERE contract_id = ?", (contract_id,))
+    existing = query_one(conn, "SELECT status FROM Contracts WHERE contract_id = %s", (contract_id,))
     if not existing:
         raise HTTPException(status_code=404, detail="Không tìm thấy hợp đồng.")
     if existing["status"] != "Draft":
         raise HTTPException(status_code=400, detail="Chỉ có thể xóa hợp đồng ở trạng thái Draft.")
-    execute(conn, "DELETE FROM dbo.Contracts WHERE contract_id = ?", (contract_id,), commit=True)
+    execute(conn, "DELETE FROM Contracts WHERE contract_id = %s", (contract_id,), commit=True)
     _log_audit(conn, int(admin_user["user_id"]), "CONTRACT_DELETE", contract_id)
     return {"message": "Đã xóa bản nháp hợp đồng."}
 
@@ -771,7 +776,7 @@ def delete_contract(
 def approve_rental_request(
     contract_id: int,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     """Admin duyệt yêu cầu thuê phòng (Pending_Approval) -> tạo hợp đồng chính thức (Draft) để ký số đôi."""
     detail = get_contract_detail(contract_id, admin_user, conn)
@@ -780,12 +785,12 @@ def approve_rental_request(
     execute(
         conn,
         """
-        UPDATE dbo.Contracts
-        SET status = N'Draft',
-            end_date = DATEADD(MONTH, lease_months, start_date),
-            title = REPLACE(title, N'Yêu cầu thuê phòng', N'Hợp đồng thuê phòng'),
-            updated_at = SYSDATETIMEOFFSET()
-        WHERE contract_id = ?
+        UPDATE Contracts
+        SET status = 'Draft',
+            end_date = (start_date + MAKE_INTERVAL(months => lease_months))::DATE,
+            title = REPLACE(title, 'Yêu cầu thuê phòng', 'Hợp đồng thuê phòng'),
+            updated_at = NOW()
+        WHERE contract_id = %s
         """,
         (contract_id,),
         commit=True,
@@ -798,7 +803,7 @@ def approve_rental_request(
 def send_contract_to_resident(
     contract_id: int,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     """Chuyển hợp đồng Draft sang Pending_User_Sign (tính hash sẵn) để gửi cư dân xem/ký."""
     detail = get_contract_detail(contract_id, admin_user, conn)
@@ -809,9 +814,9 @@ def send_contract_to_resident(
     execute(
         conn,
         """
-        UPDATE dbo.Contracts
-        SET status = N'Pending_User_Sign', contract_hash_sha256 = ?, updated_at = SYSDATETIMEOFFSET()
-        WHERE contract_id = ?
+        UPDATE Contracts
+        SET status = 'Pending_User_Sign', contract_hash_sha256 = %s, updated_at = NOW()
+        WHERE contract_id = %s
         """,
         (c_hash, contract_id),
         commit=True,
@@ -826,7 +831,7 @@ async def request_contract_otp(
     signer_role: str = Query(..., pattern="^(Admin|Resident)$"),
     cccd: str | None = Query(default=None),
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     detail = get_contract_detail(contract_id, current_user, conn)
     # Tính ContractHash duy nhất 1 lần ở bước xin OTP (nếu Admin ký lại bản nháp thì cập nhật hash mới) và lưu ngay vào DB
@@ -834,7 +839,7 @@ async def request_contract_otp(
         c_hash = _compute_hash(_canonical_dict(detail))
         execute(
             conn,
-            "UPDATE dbo.Contracts SET contract_hash_sha256 = ?, updated_at = SYSDATETIMEOFFSET() WHERE contract_id = ?",
+            "UPDATE Contracts SET contract_hash_sha256 = %s, updated_at = NOW() WHERE contract_id = %s",
             (c_hash, contract_id),
             commit=True,
         )
@@ -864,7 +869,7 @@ async def admin_sign_contract(
     contract_id: int,
     req: SignContractRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     detail = get_contract_detail(contract_id, admin_user, conn)
     if detail["status"] not in ("Draft", "Pending_Admin_Sign"):
@@ -902,19 +907,19 @@ async def admin_sign_contract(
         cur = conn.cursor()
         cur.execute(
             """
-            UPDATE dbo.Contracts
-            SET status = ?,
-                contract_hash_sha256 = ?,
-                admin_signature_base64 = ?,
-                admin_certificate_pem = ?,
-                admin_cert_serial = ?,
-                admin_signer_name = ?,
-                admin_signed_at = SYSDATETIMEOFFSET(),
-                ca_issuer = ?,
-                is_verified = CASE WHEN ? = N'HieuLuc' THEN 1 ELSE is_verified END,
-                verified_at = CASE WHEN ? = N'HieuLuc' THEN SYSDATETIMEOFFSET() ELSE verified_at END,
-                updated_at = SYSDATETIMEOFFSET()
-            WHERE contract_id = ?
+            UPDATE Contracts
+            SET status = %s,
+                contract_hash_sha256 = %s,
+                admin_signature_base64 = %s,
+                admin_certificate_pem = %s,
+                admin_cert_serial = %s,
+                admin_signer_name = %s,
+                admin_signed_at = NOW(),
+                ca_issuer = %s,
+                is_verified = CASE WHEN %s = 'HieuLuc' THEN TRUE ELSE is_verified END,
+                verified_at = CASE WHEN %s = 'HieuLuc' THEN NOW() ELSE verified_at END,
+                updated_at = NOW()
+            WHERE contract_id = %s
             """,
             (
                 next_status,
@@ -929,6 +934,7 @@ async def admin_sign_contract(
                 contract_id,
             ),
         )
+        cur.close()
         if next_status == "HieuLuc":
             generated_invoice_code = _activate_contract_and_generate_invoice(conn, detail, int(admin_user["user_id"]))
         conn.commit()
@@ -965,7 +971,7 @@ async def admin_sign_contract(
 def revoke_contract_to_draft(
     contract_id: int,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     detail = get_contract_detail(contract_id, admin_user, conn)
     if detail["status"] not in ("ChoUserKy", "Pending_User_Sign"):
@@ -973,13 +979,13 @@ def revoke_contract_to_draft(
     execute(
         conn,
         """
-        UPDATE dbo.Contracts
-        SET status = N'Draft', contract_hash_sha256 = NULL,
+        UPDATE Contracts
+        SET status = 'Draft', contract_hash_sha256 = NULL,
             admin_signature_base64 = NULL, admin_certificate_pem = NULL, admin_cert_serial = NULL,
             admin_signer_name = NULL, admin_signed_at = NULL,
-            is_verified = 0, verified_at = NULL,
-            updated_at = SYSDATETIMEOFFSET()
-        WHERE contract_id = ?
+            is_verified = FALSE, verified_at = NULL,
+            updated_at = NOW()
+        WHERE contract_id = %s
         """,
         (contract_id,),
         commit=True,
@@ -998,7 +1004,7 @@ async def user_sign_contract(
     contract_id: int,
     req: SignContractRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     detail = get_contract_detail(contract_id, current_user, conn)
     if detail["status"] not in ("ChoUserKy", "Pending_User_Sign"):
@@ -1037,19 +1043,19 @@ async def user_sign_contract(
         cur = conn.cursor()
         cur.execute(
             """
-            UPDATE dbo.Contracts
-            SET status = ?,
-                contract_hash_sha256 = ?,
-                resident_signature_base64 = ?,
-                resident_certificate_pem = ?,
-                resident_cert_serial = ?,
-                resident_signer_name = ?,
-                resident_signed_at = SYSDATETIMEOFFSET(),
-                ca_issuer = ?,
-                is_verified = CASE WHEN ? = N'HieuLuc' THEN 1 ELSE is_verified END,
-                verified_at = CASE WHEN ? = N'HieuLuc' THEN SYSDATETIMEOFFSET() ELSE verified_at END,
-                updated_at = SYSDATETIMEOFFSET()
-            WHERE contract_id = ?
+            UPDATE Contracts
+            SET status = %s,
+                contract_hash_sha256 = %s,
+                resident_signature_base64 = %s,
+                resident_certificate_pem = %s,
+                resident_cert_serial = %s,
+                resident_signer_name = %s,
+                resident_signed_at = NOW(),
+                ca_issuer = %s,
+                is_verified = CASE WHEN %s = 'HieuLuc' THEN TRUE ELSE is_verified END,
+                verified_at = CASE WHEN %s = 'HieuLuc' THEN NOW() ELSE verified_at END,
+                updated_at = NOW()
+            WHERE contract_id = %s
             """,
             (
                 next_status,
@@ -1064,6 +1070,7 @@ async def user_sign_contract(
                 contract_id,
             ),
         )
+        cur.close()
         if next_status == "HieuLuc":
             generated_invoice_code = _activate_contract_and_generate_invoice(conn, detail, int(current_user["user_id"]))
         conn.commit()
@@ -1099,7 +1106,7 @@ def user_reject_sign(
     contract_id: int,
     req: RejectSignRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     detail = get_contract_detail(contract_id, current_user, conn)
     if detail["status"] != "Pending_User_Sign":
@@ -1107,8 +1114,8 @@ def user_reject_sign(
     execute(
         conn,
         """
-        INSERT INTO dbo.ContractRequests (contract_id, requester_id, room_id, request_type, request_notes, status)
-        VALUES (?, ?, ?, N'SIGN_REJECTION', ?, N'Pending')
+        INSERT INTO ContractRequests (contract_id, requester_id, room_id, request_type, request_notes, status)
+        VALUES (%s, %s, %s, 'SIGN_REJECTION', %s, 'Pending')
         """,
         (contract_id, int(current_user["user_id"]), detail["room_id"], req.reason),
         commit=True,
@@ -1116,13 +1123,13 @@ def user_reject_sign(
     execute(
         conn,
         """
-        UPDATE dbo.Contracts
-        SET status = N'Draft', contract_hash_sha256 = NULL,
+        UPDATE Contracts
+        SET status = 'Draft', contract_hash_sha256 = NULL,
             admin_signature_base64 = NULL, admin_certificate_pem = NULL, admin_cert_serial = NULL,
             admin_signer_name = NULL, admin_signed_at = NULL,
-            is_verified = 0, verified_at = NULL,
-            updated_at = SYSDATETIMEOFFSET()
-        WHERE contract_id = ?
+            is_verified = FALSE, verified_at = NULL,
+            updated_at = NOW()
+        WHERE contract_id = %s
         """,
         (contract_id,),
         commit=True,
@@ -1141,7 +1148,7 @@ def renew_contract(
     contract_id: int,
     payload: RenewContractRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     """Gia hạn hợp đồng đang hiệu lực / sắp hết hạn / hết hạn."""
     detail = get_contract_detail(contract_id, admin_user, conn)
@@ -1160,9 +1167,9 @@ def renew_contract(
     execute(
         conn,
         """
-        UPDATE dbo.Contracts
-        SET end_date = ?, monthly_price = ?, terms_content = ?, status = N'Active', updated_at = SYSDATETIMEOFFSET()
-        WHERE contract_id = ?
+        UPDATE Contracts
+        SET end_date = %s, monthly_price = %s, terms_content = %s, status = 'Active', updated_at = NOW()
+        WHERE contract_id = %s
         """,
         (new_end, new_price, new_terms, contract_id),
         commit=True,
@@ -1176,7 +1183,7 @@ def reject_and_request_edit(
     contract_id: int,
     req: RejectSignRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     """User từ chối ký (Pending_User_Sign / ChoUserKy) -> hủy chữ ký Admin, đẩy hợp đồng về Draft kèm yêu cầu sửa."""
     detail = get_contract_detail(contract_id, current_user, conn)
@@ -1186,18 +1193,18 @@ def reject_and_request_edit(
     execute(
         conn,
         """
-        UPDATE dbo.Contracts
-        SET status = N'Draft',
+        UPDATE Contracts
+        SET status = 'Draft',
             contract_hash_sha256 = NULL,
             admin_signature_base64 = NULL,
             admin_certificate_pem = NULL,
             admin_cert_serial = NULL,
             admin_signer_name = NULL,
             admin_signed_at = NULL,
-            is_verified = 0,
+            is_verified = FALSE,
             verified_at = NULL,
-            updated_at = SYSDATETIMEOFFSET()
-        WHERE contract_id = ?
+            updated_at = NOW()
+        WHERE contract_id = %s
         """,
         (contract_id,),
         commit=True,
@@ -1205,8 +1212,8 @@ def reject_and_request_edit(
     execute(
         conn,
         """
-        INSERT INTO dbo.ContractRequests (contract_id, requester_id, room_id, request_type, request_notes, status)
-        VALUES (?, ?, ?, N'ChinhSuaNhap', ?, N'DaTiepNhan')
+        INSERT INTO ContractRequests (contract_id, requester_id, room_id, request_type, request_notes, status)
+        VALUES (%s, %s, %s, 'ChinhSuaNhap', %s, 'DaTiepNhan')
         """,
         (contract_id, int(current_user["user_id"]), detail["room_id"], reason),
         commit=True,
@@ -1223,7 +1230,7 @@ def reject_and_request_edit(
 def request_early_termination(
     contract_id: int,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     """Gửi mã OTP 6 số qua Email cư dân để xác nhận chấm dứt hợp đồng trước thời hạn."""
     detail = get_contract_detail(contract_id, current_user, conn)
@@ -1240,7 +1247,7 @@ def request_early_termination(
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
     execute(
         conn,
-        "INSERT INTO dbo.OtpVerifications (user_id, purpose, channel, destination, code_hash, expires_at) VALUES (?, N'SIGN_CONTRACT', N'EMAIL', ?, ?, ?)",
+        "INSERT INTO OtpVerifications (user_id, purpose, channel, destination, code_hash, expires_at) VALUES (%s, 'SIGN_CONTRACT', 'EMAIL', %s, %s, %s)",
         (int(current_user["user_id"]), to_email, hash_token(otp), expires_at),
         commit=True,
     )
@@ -1279,7 +1286,7 @@ def confirm_early_termination(
     contract_id: int,
     req: EarlyTerminationConfirmRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     """Xác nhận OTP chấm dứt hợp đồng trước thời hạn -> ChamDutTruocThoiHan, trả slot phòng & ngắt dịch vụ."""
     detail = get_contract_detail(contract_id, current_user, conn)
@@ -1290,10 +1297,11 @@ def confirm_early_termination(
     otp_row = query_one(
         conn,
         """
-        SELECT TOP (1) otp_id, code_hash, expires_at
-        FROM dbo.OtpVerifications
-        WHERE user_id = ? AND purpose = N'SIGN_CONTRACT' AND consumed_at IS NULL
+        SELECT otp_id, code_hash, expires_at
+        FROM OtpVerifications
+        WHERE user_id = %s AND purpose = 'SIGN_CONTRACT' AND consumed_at IS NULL
         ORDER BY created_at DESC
+        LIMIT 1
         """,
         (uid,),
     )
@@ -1301,35 +1309,36 @@ def confirm_early_termination(
         raise HTTPException(status_code=400, detail="Mã OTP không chính xác hoặc đã hết hạn.")
 
     cur = conn.cursor()
-    cur.execute("UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE otp_id = ?", (otp_row["otp_id"],))
+    cur.execute("UPDATE OtpVerifications SET consumed_at = NOW() WHERE otp_id = %s", (otp_row["otp_id"],))
     cur.execute(
-        "UPDATE dbo.Contracts SET status = N'ChamDutTruocThoiHan', liquidation_reason = ?, liquidated_at = SYSDATETIMEOFFSET(), updated_at = SYSDATETIMEOFFSET() WHERE contract_id = ?",
+        "UPDATE Contracts SET status = 'ChamDutTruocThoiHan', liquidation_reason = %s, liquidated_at = NOW(), updated_at = NOW() WHERE contract_id = %s",
         (req.reason or "Cư dân chấm dứt hợp đồng trước thời hạn", contract_id),
     )
     cur.execute(
-        "UPDATE dbo.RoomRegistrations SET status = N'ENDED', move_out_date = CAST(GETDATE() AS DATE), updated_at = SYSDATETIMEOFFSET() WHERE room_id = ? AND user_id = ? AND status = N'ACTIVE'",
+        "UPDATE RoomRegistrations SET status = 'ENDED', move_out_date = CURRENT_DATE, updated_at = NOW() WHERE room_id = %s AND user_id = %s AND status = 'ACTIVE'",
         (detail["room_id"], detail["resident_id"]),
     )
     cur.execute(
         """
-        UPDATE dbo.ServiceSubscriptions
-        SET status = N'CANCELLED', cancelled_at = SYSDATETIMEOFFSET(), updated_at = SYSDATETIMEOFFSET()
-        WHERE user_id = ? AND status IN (N'ACTIVE', N'PENDING', N'PENDING_PAYMENT')
+        UPDATE ServiceSubscriptions
+        SET status = 'CANCELLED', cancelled_at = NOW(), updated_at = NOW()
+        WHERE user_id = %s AND status IN ('ACTIVE', 'PENDING', 'PENDING_PAYMENT')
         """,
         (detail["resident_id"],),
     )
-    cur.execute("SELECT COUNT(*) FROM dbo.Contracts WHERE room_id = ? AND status = N'HieuLuc'", (detail["room_id"],))
+    cur.execute("SELECT COUNT(*) FROM Contracts WHERE room_id = %s AND status = 'HieuLuc'", (detail["room_id"],))
     active_cnt = int(cur.fetchone()[0] or 0)
     cur.execute(
         """
-        UPDATE dbo.Rooms
-        SET current_occupants = ?,
-            status = CASE WHEN status = N'MAINTENANCE' THEN N'MAINTENANCE' WHEN ? >= max_occupants THEN N'REGISTERED' ELSE N'AVAILABLE' END,
-            updated_at = SYSDATETIMEOFFSET()
-        WHERE room_id = ?
+        UPDATE Rooms
+        SET current_occupants = %s,
+            status = CASE WHEN status = 'MAINTENANCE' THEN 'MAINTENANCE' WHEN %s >= max_occupants THEN 'REGISTERED' ELSE 'AVAILABLE' END,
+            updated_at = NOW()
+        WHERE room_id = %s
         """,
         (active_cnt, active_cnt, detail["room_id"]),
     )
+    cur.close()
     conn.commit()
     _log_audit(conn, uid, "EARLY_TERMINATION", contract_id, {"room_id": detail["room_id"]})
     return {"contract_id": contract_id, "status": "ChamDutTruocThoiHan", "message": "Đã chấm dứt hợp đồng trước thời hạn và trả lại chỗ trống cho phòng."}
@@ -1340,7 +1349,7 @@ def confirm_early_termination(
 def export_contract_json(
     contract_id: int,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     detail = get_contract_detail(contract_id, current_user, conn)
     if detail["status"] not in ("HieuLuc", "HetHan", "ChamDutTruocThoiHan"):
@@ -1397,7 +1406,7 @@ def export_contract_json(
 def export_contract_pdf(
     contract_id: int,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     detail = get_contract_detail(contract_id, current_user, conn)
     if detail["status"] not in ("HieuLuc", "HetHan", "ChamDutTruocThoiHan"):
@@ -1444,7 +1453,7 @@ def export_contract_pdf(
     buffer.seek(0)
 
     pdf_path = f"/api/contracts/{contract_id}/export-pdf"
-    execute(conn, "UPDATE dbo.Contracts SET file_path = ?, pdf_url = ? WHERE contract_id = ?", (pdf_path, pdf_path, contract_id), commit=True)
+    execute(conn, "UPDATE Contracts SET file_path = %s, pdf_url = %s WHERE contract_id = %s", (pdf_path, pdf_path, contract_id), commit=True)
 
     return StreamingResponse(
         buffer,
@@ -1461,7 +1470,7 @@ def export_contract_pdf(
 async def verify_contract_1click(
     contract_id: int,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     detail = get_contract_detail(contract_id, current_user, conn)
     if detail["status"] not in ("HieuLuc", "HetHan", "ChamDutTruocThoiHan"):
@@ -1500,8 +1509,8 @@ async def verify_contract_1click(
     is_valid = bool(ca_data.get("is_valid"))
     execute(
         conn,
-        "UPDATE dbo.Contracts SET is_verified = ?, verified_at = SYSDATETIMEOFFSET() WHERE contract_id = ?",
-        (1 if is_valid else 0, contract_id),
+        "UPDATE Contracts SET is_verified = %s, verified_at = NOW() WHERE contract_id = %s",
+        (is_valid, contract_id),
         commit=True,
     )
     _log_signature(
@@ -1529,7 +1538,7 @@ async def verify_contract_1click(
 async def verify_offline_contract(
     envelope: dict[str, Any] = Body(...),
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     if not isinstance(envelope, dict):
         raise HTTPException(status_code=400, detail="File không đúng định dạng gói chứng từ hợp đồng số chuẩn.")
@@ -1577,24 +1586,24 @@ async def verify_offline_contract(
 async def verify_lookup(
     payload: VerifyLookupRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     """Tra cứu & xác thực chứng từ theo mã hợp đồng, mã hash hoặc chuỗi chữ ký/serial."""
     where_parts: list[str] = []
     params: list[Any] = []
     if payload.contract_code and payload.contract_code.strip():
-        where_parts.append("c.contract_code = ?")
+        where_parts.append("c.contract_code = %s")
         params.append(payload.contract_code.strip())
     if payload.contract_hash and payload.contract_hash.strip():
-        where_parts.append("c.contract_hash_sha256 = ?")
+        where_parts.append("c.contract_hash_sha256 = %s")
         params.append(payload.contract_hash.strip().lower())
     if payload.cert_serial and payload.cert_serial.strip():
         s = payload.cert_serial.strip()
-        where_parts.append("(c.admin_cert_serial = ? OR c.resident_cert_serial = ?)")
+        where_parts.append("(c.admin_cert_serial = %s OR c.resident_cert_serial = %s)")
         params.extend([s, s])
     if payload.signature and payload.signature.strip():
         sig = payload.signature.strip()
-        where_parts.append("(c.admin_signature_base64 = ? OR c.resident_signature_base64 = ?)")
+        where_parts.append("(c.admin_signature_base64 = %s OR c.resident_signature_base64 = %s)")
         params.extend([sig, sig])
 
     if not where_parts:
@@ -1644,8 +1653,8 @@ async def verify_lookup(
         conn,
         """
         SELECT log_id, signer_role, signer_name, signer_email, cert_serial, ca_issuer, action, contract_hash, is_valid, details, signed_at
-        FROM dbo.ContractSignatureLogs
-        WHERE contract_id = ?
+        FROM ContractSignatureLogs
+        WHERE contract_id = %s
         ORDER BY log_id DESC
         """,
         (detail["contract_id"],),
@@ -1708,10 +1717,10 @@ _REQ_SELECT = """
            COALESCE(cr.room_id, c.room_id) AS room_id, r.room_code, r.rent_price AS monthly_price, r.deposit_amount,
            cr.request_type, cr.expected_start_date, cr.lease_months,
            cr.request_notes, cr.admin_response, cr.status, cr.created_at, cr.resolved_at
-    FROM dbo.ContractRequests cr
-    JOIN dbo.Users u ON u.user_id = cr.requester_id
-    LEFT JOIN dbo.Contracts c ON c.contract_id = cr.contract_id
-    LEFT JOIN dbo.Rooms r ON r.room_id = COALESCE(cr.room_id, c.room_id)
+    FROM ContractRequests cr
+    JOIN Users u ON u.user_id = cr.requester_id
+    LEFT JOIN Contracts c ON c.contract_id = cr.contract_id
+    LEFT JOIN Rooms r ON r.room_id = COALESCE(cr.room_id, c.room_id)
 """
 
 
@@ -1722,15 +1731,15 @@ _REQ_SELECT = """
 def list_contract_requests(
     status_filter: str | None = Query(None, alias="status"),
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     where = ["1=1"]
     params: list = []
     if str(current_user["role"]).upper() != "ADMIN":
-        where.append("cr.requester_id = ?")
+        where.append("cr.requester_id = %s")
         params.append(int(current_user["user_id"]))
     if status_filter and status_filter != "ALL":
-        where.append("cr.status = ?")
+        where.append("cr.status = %s")
         params.append(status_filter)
 
     return query_all(
@@ -1745,7 +1754,7 @@ def list_contract_requests(
 def create_contract_request(
     payload: ContractRequestCreate,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     uid = int(current_user["user_id"])
     rtype = payload.request_type.strip()
@@ -1760,18 +1769,18 @@ def create_contract_request(
         _check_resident_has_other_contract(conn, uid)
         open_req = query_one(
             conn,
-            "SELECT TOP (1) request_id FROM dbo.ContractRequests WHERE requester_id = ? AND request_type = N'TaoHopDong' AND status IN (N'DaTiepNhan', N'DangThaoLuan', N'Pending')",
+            "SELECT request_id FROM ContractRequests WHERE requester_id = %s AND request_type = 'TaoHopDong' AND status IN ('DaTiepNhan', 'DangThaoLuan', 'Pending') LIMIT 1",
             (uid,),
         )
         if open_req:
             raise HTTPException(status_code=409, detail="Bạn đang có 1 yêu cầu tạo hợp đồng chờ xử lý.")
-        room = query_one(conn, "SELECT room_id, max_occupants, current_occupants, status FROM dbo.Rooms WHERE room_id = ? AND deleted_at IS NULL", (payload.room_id,))
+        room = query_one(conn, "SELECT room_id, max_occupants, current_occupants, status FROM Rooms WHERE room_id = %s AND deleted_at IS NULL", (payload.room_id,))
         if not room or room["status"] == "MAINTENANCE" or int(room["current_occupants"]) >= int(room["max_occupants"]):
             raise HTTPException(status_code=409, detail="Phòng không trống hoặc đang bảo trì.")
     elif rtype == "ChinhSuaNhap":
         if not payload.contract_id:
             raise HTTPException(status_code=400, detail="Vui lòng chọn hợp đồng nháp cần chỉnh sửa.")
-        con = query_one(conn, "SELECT status, resident_id FROM dbo.Contracts WHERE contract_id = ?", (payload.contract_id,))
+        con = query_one(conn, "SELECT status, resident_id FROM Contracts WHERE contract_id = %s", (payload.contract_id,))
         if not con or int(con["resident_id"]) != uid or con["status"] != "Draft":
             raise HTTPException(status_code=400, detail="Chỉ gửi yêu cầu chỉnh sửa khi hợp đồng đang ở trạng thái Nháp (Draft).")
     else:
@@ -1780,13 +1789,14 @@ def create_contract_request(
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.ContractRequests (contract_id, requester_id, room_id, request_type, expected_start_date, lease_months, request_notes, status)
-        OUTPUT INSERTED.request_id
-        VALUES (?, ?, ?, ?, ?, ?, ?, N'DaTiepNhan')
+        INSERT INTO ContractRequests (contract_id, requester_id, room_id, request_type, expected_start_date, lease_months, request_notes, status)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, 'DaTiepNhan')
+        RETURNING request_id
         """,
         (payload.contract_id, uid, payload.room_id, rtype, exp_date, months, payload.request_notes.strip()),
     )
     req_id = int(cur.fetchone()[0])
+    cur.close()
     conn.commit()
     return {"request_id": req_id, "status": "DaTiepNhan", "message": "Đã gửi yêu cầu thành công (Đã tiếp nhận)."}
 
@@ -1796,9 +1806,9 @@ def reply_contract_request(
     request_id: int,
     payload: ContractRequestReply,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    row = query_one(conn, "SELECT request_id, requester_id, admin_response, status FROM dbo.ContractRequests WHERE request_id = ?", (request_id,))
+    row = query_one(conn, "SELECT request_id, requester_id, admin_response, status FROM ContractRequests WHERE request_id = %s", (request_id,))
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu.")
     is_admin = str(current_user["role"]).upper() == "ADMIN"
@@ -1815,7 +1825,7 @@ def reply_contract_request(
 
     execute(
         conn,
-        "UPDATE dbo.ContractRequests SET admin_response = ?, status = N'DangThaoLuan', handled_by = CASE WHEN ? = 1 THEN ? ELSE handled_by END WHERE request_id = ?",
+        "UPDATE ContractRequests SET admin_response = %s, status = 'DangThaoLuan', handled_by = CASE WHEN %s = 1 THEN %s ELSE handled_by END WHERE request_id = %s",
         (new_hist, 1 if is_admin else 0, int(current_user["user_id"]), request_id),
         commit=True,
     )
@@ -1826,16 +1836,16 @@ def reply_contract_request(
 def cancel_contract_request(
     request_id: int,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    row = query_one(conn, "SELECT request_id, requester_id, status FROM dbo.ContractRequests WHERE request_id = ?", (request_id,))
+    row = query_one(conn, "SELECT request_id, requester_id, status FROM ContractRequests WHERE request_id = %s", (request_id,))
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu.")
     if int(row["requester_id"]) != int(current_user["user_id"]):
         raise HTTPException(status_code=403, detail="Không có quyền hủy yêu cầu này.")
     if row["status"] not in ("DaTiepNhan", "DangThaoLuan", "Pending"):
         raise HTTPException(status_code=400, detail="Chỉ hủy được yêu cầu chưa chốt.")
-    execute(conn, "UPDATE dbo.ContractRequests SET status = N'DaHuy', resolved_at = SYSDATETIMEOFFSET() WHERE request_id = ?", (request_id,), commit=True)
+    execute(conn, "UPDATE ContractRequests SET status = 'DaHuy', resolved_at = NOW() WHERE request_id = %s", (request_id,), commit=True)
     return {"request_id": request_id, "status": "DaHuy", "message": "Đã hủy yêu cầu."}
 
 
@@ -1844,9 +1854,9 @@ def reject_contract_request(
     request_id: int,
     payload: ContractRequestDecision,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    row = query_one(conn, "SELECT request_id, admin_response, status FROM dbo.ContractRequests WHERE request_id = ?", (request_id,))
+    row = query_one(conn, "SELECT request_id, admin_response, status FROM ContractRequests WHERE request_id = %s", (request_id,))
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu.")
     reason = (payload.admin_response or "Ban quản lý từ chối yêu cầu.").strip()
@@ -1855,7 +1865,7 @@ def reject_contract_request(
     new_hist = f"{prev}\n[{ts} - Admin Từ chối]: {reason}" if prev else f"[{ts} - Admin Từ chối]: {reason}"
     execute(
         conn,
-        "UPDATE dbo.ContractRequests SET status = N'BiTuChoi', admin_response = ?, handled_by = ?, resolved_at = SYSDATETIMEOFFSET() WHERE request_id = ?",
+        "UPDATE ContractRequests SET status = 'BiTuChoi', admin_response = %s, handled_by = %s, resolved_at = NOW() WHERE request_id = %s",
         (new_hist, int(admin_user["user_id"]), request_id),
         commit=True,
     )
@@ -1867,9 +1877,9 @@ def accept_contract_request(
     request_id: int,
     payload: ContractRequestDecision | None = None,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    row = query_one(conn, f"{_REQ_SELECT} WHERE cr.request_id = ?", (request_id,))
+    row = query_one(conn, f"{_REQ_SELECT} WHERE cr.request_id = %s", (request_id,))
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu.")
     if row["status"] not in ("DaTiepNhan", "DangThaoLuan", "Pending"):
@@ -1912,7 +1922,7 @@ def accept_contract_request(
 
     execute(
         conn,
-        "UPDATE dbo.ContractRequests SET status = N'DaChapNhan', admin_response = ?, handled_by = ?, resolved_at = SYSDATETIMEOFFSET() WHERE request_id = ?",
+        "UPDATE ContractRequests SET status = 'DaChapNhan', admin_response = %s, handled_by = %s, resolved_at = NOW() WHERE request_id = %s",
         (new_hist, int(admin_user["user_id"]), request_id),
         commit=True,
     )
@@ -1920,7 +1930,7 @@ def accept_contract_request(
         new_terms = (payload.updated_terms_content if payload and payload.updated_terms_content else f"{row.get('contract_terms') or ''}\n[Cập nhật theo thảo luận]: {note}").strip()
         execute(
             conn,
-            "UPDATE dbo.Contracts SET terms_content = ?, updated_at = SYSDATETIMEOFFSET() WHERE contract_id = ? AND status = N'Draft'",
+            "UPDATE Contracts SET terms_content = %s, updated_at = NOW() WHERE contract_id = %s AND status = 'Draft'",
             (new_terms, row["contract_id"]),
             commit=True,
         )
@@ -1933,14 +1943,14 @@ def resolve_contract_request(
     request_id: int,
     payload: ResolveContractRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     affected = execute(
         conn,
         """
-        UPDATE dbo.ContractRequests
-        SET status = ?, admin_response = ?, handled_by = ?, resolved_at = SYSDATETIMEOFFSET()
-        WHERE request_id = ?
+        UPDATE ContractRequests
+        SET status = %s, admin_response = %s, handled_by = %s, resolved_at = NOW()
+        WHERE request_id = %s
         """,
         (payload.status, payload.admin_response, int(admin_user["user_id"]), request_id),
         commit=True,

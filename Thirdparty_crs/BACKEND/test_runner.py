@@ -1,4 +1,4 @@
-﻿import sys, os, hashlib, json
+import sys, os, hashlib, json
 sys.path.insert(0, r"c:\DuAnVibeCode\duanma\Thirdparty_crs\BACKEND")
 
 from starlette.testclient import TestClient
@@ -25,7 +25,7 @@ with TestClient(app) as client:
 
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT TOP 1 otp_code FROM dbo.ca_otps WHERE cccd = ? AND purpose = ? ORDER BY otp_id DESC", ("001099000001", "REGISTER"))
+    cur.execute("SELECT otp_code FROM ca_otps WHERE cccd = %s AND purpose = %s ORDER BY otp_id DESC LIMIT 1", ("001099000001", "REGISTER"))
     admin_reg_otp = cur.fetchone()[0]
     print("Admin Register OTP from DB:", admin_reg_otp)
 
@@ -49,7 +49,7 @@ with TestClient(app) as client:
         "purpose": "REGISTER"
     })
     assert res.status_code == 200
-    cur.execute("SELECT TOP 1 otp_code FROM dbo.ca_otps WHERE cccd = ? AND purpose = ? ORDER BY otp_id DESC", ("079099000002", "REGISTER"))
+    cur.execute("SELECT otp_code FROM ca_otps WHERE cccd = %s AND purpose = %s ORDER BY otp_id DESC LIMIT 1", ("079099000002", "REGISTER"))
     res_reg_otp = cur.fetchone()[0]
 
     res = client.post("/api/ca/register-cert", json={
@@ -92,7 +92,7 @@ with TestClient(app) as client:
         "contract_hash_sha256": contract_hash
     })
     assert res.status_code == 200
-    cur.execute("SELECT TOP 1 otp_code FROM dbo.ca_otps WHERE cccd = ? AND purpose = ? ORDER BY otp_id DESC", ("001099000001", "SIGN"))
+    cur.execute("SELECT otp_code FROM ca_otps WHERE cccd = %s AND purpose = %s ORDER BY otp_id DESC LIMIT 1", ("001099000001", "SIGN"))
     admin_sign_otp = cur.fetchone()[0]
 
     res = client.post("/api/ca/sign-hash", json={
@@ -112,7 +112,7 @@ with TestClient(app) as client:
         "contract_hash_sha256": contract_hash
     })
     assert res.status_code == 200
-    cur.execute("SELECT TOP 1 otp_code FROM dbo.ca_otps WHERE cccd = ? AND purpose = ? ORDER BY otp_id DESC", ("079099000002", "SIGN"))
+    cur.execute("SELECT otp_code FROM ca_otps WHERE cccd = %s AND purpose = %s ORDER BY otp_id DESC LIMIT 1", ("079099000002", "SIGN"))
     resident_sign_otp = cur.fetchone()[0]
 
     res = client.post("/api/ca/sign-hash", json={

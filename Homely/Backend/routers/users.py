@@ -1,7 +1,7 @@
 """Admin Users management router (8 full endpoints + KPI stats)."""
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-import pyodbc
+from psycopg2.extensions import connection as PgConnection
 
 from core.database import execute, get_db, query_all, query_one, query_scalar
 from core.security import hash_password, mask_cccd, require_admin, revoke_all_refresh_tokens
@@ -40,17 +40,17 @@ class BulkActionRequest(BaseModel):
     action: str = Field(pattern="^(LOCK|UNLOCK|DELETE)$")
 
 
-def _fetch_kpi_stats(conn: pyodbc.Connection) -> dict:
+def _fetch_kpi_stats(conn: PgConnection) -> dict:
     row = query_one(
         conn,
         """
-        SELECT COUNT_BIG(*) AS total,
-               SUM(CASE WHEN status = N'ACTIVE' THEN 1 ELSE 0 END) AS active,
-               SUM(CASE WHEN status = N'LOCKED' THEN 1 ELSE 0 END) AS locked,
-               SUM(CASE WHEN YEAR(created_at) = YEAR(SYSDATETIMEOFFSET())
-                         AND MONTH(created_at) = MONTH(SYSDATETIMEOFFSET()) THEN 1 ELSE 0 END) AS created_month
-        FROM dbo.Users
-        WHERE role = N'USER' AND is_deleted = 0
+        SELECT COUNT(*) AS total,
+               COALESCE(SUM(CASE WHEN status = 'ACTIVE' THEN 1 ELSE 0 END), 0) AS active,
+               COALESCE(SUM(CASE WHEN status = 'LOCKED' THEN 1 ELSE 0 END), 0) AS locked,
+               COALESCE(SUM(CASE WHEN EXTRACT(YEAR FROM created_at) = EXTRACT(YEAR FROM NOW())
+                                  AND EXTRACT(MONTH FROM created_at) = EXTRACT(MONTH FROM NOW()) THEN 1 ELSE 0 END), 0) AS created_month
+        FROM Users
+        WHERE role = 'USER' AND is_deleted = FALSE
         """,
     )
     return row or {"total": 0, "active": 0, "locked": 0, "created_month": 0}
@@ -66,38 +66,38 @@ def list_users(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=1000),
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    where = ["u.role = N'USER'"]
+    where = ["u.role = 'USER'"]
     params: list = []
 
     if include_deleted:
-        where.append("u.is_deleted = 1")
+        where.append("u.is_deleted = TRUE")
     else:
-        where.append("u.is_deleted = 0")
+        where.append("u.is_deleted = FALSE")
 
     kw = (search if search is not None else q) or ""
     if kw.strip():
         like = f"%{kw.strip()}%"
-        where.append("(u.full_name LIKE ? OR u.email LIKE ? OR u.phone LIKE ? OR u.cccd LIKE ?)")
+        where.append("(u.full_name ILIKE %s OR u.email ILIKE %s OR u.phone ILIKE %s OR u.cccd ILIKE %s)")
         params.extend([like, like, like, like])
 
     if status and not include_deleted:
-        where.append("u.status = ?")
+        where.append("u.status = %s")
         params.append(status.upper())
 
     if room_id is not None:
-        where.append("r.room_id = ?")
+        where.append("r.room_id = %s")
         params.append(room_id)
 
     where_sql = " WHERE " + " AND ".join(where)
     total = query_scalar(
         conn,
         f"""
-        SELECT COUNT_BIG(*)
-        FROM dbo.Users u
-        LEFT JOIN dbo.RoomRegistrations rr ON rr.user_id = u.user_id AND rr.status = N'ACTIVE'
-        LEFT JOIN dbo.Rooms r ON r.room_id = rr.room_id
+        SELECT COUNT(*)
+        FROM Users u
+        LEFT JOIN RoomRegistrations rr ON rr.user_id = u.user_id AND rr.status = 'ACTIVE'
+        LEFT JOIN Rooms r ON r.room_id = rr.room_id
         {where_sql}
         """,
         tuple(params),
@@ -111,12 +111,12 @@ def list_users(
                u.cccd, u.cccd_masked, u.date_of_birth, u.gender, u.address,
                u.email_verified, u.is_active, u.is_deleted, u.status, u.created_at, u.deleted_at,
                r.room_id, r.room_code, rr.move_in_date
-        FROM dbo.Users u
-        LEFT JOIN dbo.RoomRegistrations rr ON rr.user_id = u.user_id AND rr.status = N'ACTIVE'
-        LEFT JOIN dbo.Rooms r ON r.room_id = rr.room_id
+        FROM Users u
+        LEFT JOIN RoomRegistrations rr ON rr.user_id = u.user_id AND rr.status = 'ACTIVE'
+        LEFT JOIN Rooms r ON r.room_id = rr.room_id
         {where_sql}
         ORDER BY u.user_id DESC
-        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+        OFFSET %s LIMIT %s
         """,
         tuple(params + [skip, page_size]),
     )
@@ -130,15 +130,15 @@ def list_users(
 
 
 @router.get("/stats")
-def user_stats(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def user_stats(_: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     return _fetch_kpi_stats(conn)
 
 
 @router.get("/rooms")
-def user_rooms(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def user_rooms(_: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     return query_all(
         conn,
-        "SELECT room_id, room_code, status FROM dbo.Rooms WHERE deleted_at IS NULL ORDER BY room_code ASC",
+        "SELECT room_id, room_code, status FROM Rooms WHERE deleted_at IS NULL ORDER BY room_code ASC",
     )
 
 
@@ -146,10 +146,10 @@ def user_rooms(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depen
 def create_user(
     payload: AdminCreateUserRequest,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     email = payload.email.strip().lower()
-    dup = query_one(conn, "SELECT user_id FROM dbo.Users WHERE LOWER(email) = ? AND is_deleted = 0", (email,))
+    dup = query_one(conn, "SELECT user_id FROM Users WHERE LOWER(email) = %s AND is_deleted = FALSE", (email,))
     if dup:
         raise HTTPException(status_code=409, detail="Email đã tồn tại trên hệ thống.")
 
@@ -161,12 +161,12 @@ def create_user(
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.Users (
+        INSERT INTO Users (
             username, email, password_hash, role, full_name, phone, cccd, cccd_masked,
             date_of_birth, gender, address, email_verified, is_active, is_deleted, status
         )
-        OUTPUT INSERTED.user_id
-        VALUES (?, ?, ?, N'USER', ?, ?, ?, ?, ?, ?, ?, 1, 1, 0, N'ACTIVE')
+        VALUES (%s, %s, %s, 'USER', %s, %s, %s, %s, %s, %s, %s, TRUE, TRUE, FALSE, 'ACTIVE')
+        RETURNING user_id
         """,
         (
             username,
@@ -193,7 +193,7 @@ def create_user(
 def get_user_detail(
     user_id: int,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     row = query_one(
         conn,
@@ -202,10 +202,10 @@ def get_user_detail(
                u.cccd, u.cccd_masked, u.date_of_birth, u.gender, u.address, u.avatar_url,
                u.email_verified, u.is_active, u.is_deleted, u.status, u.last_login_at, u.created_at,
                r.room_id, r.room_code, rr.move_in_date
-        FROM dbo.Users u
-        LEFT JOIN dbo.RoomRegistrations rr ON rr.user_id = u.user_id AND rr.status = N'ACTIVE'
-        LEFT JOIN dbo.Rooms r ON r.room_id = rr.room_id
-        WHERE u.user_id = ?
+        FROM Users u
+        LEFT JOIN RoomRegistrations rr ON rr.user_id = u.user_id AND rr.status = 'ACTIVE'
+        LEFT JOIN Rooms r ON r.room_id = rr.room_id
+        WHERE u.user_id = %s
         """,
         (user_id,),
     )
@@ -219,62 +219,62 @@ def update_user(
     user_id: int,
     payload: AdminUpdateUserRequest,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    existing = query_one(conn, "SELECT user_id FROM dbo.Users WHERE user_id = ? AND is_deleted = 0", (user_id,))
+    existing = query_one(conn, "SELECT user_id FROM Users WHERE user_id = %s AND is_deleted = FALSE", (user_id,))
     if not existing:
         raise HTTPException(status_code=404, detail="Không tìm thấy cư dân.")
 
     updates = []
     params = []
     if payload.full_name is not None:
-        updates.append("full_name = ?")
+        updates.append("full_name = %s")
         params.append(payload.full_name.strip())
     if payload.email is not None:
-        updates.append("email = ?")
+        updates.append("email = %s")
         params.append(payload.email.strip().lower())
     if payload.phone is not None:
-        updates.append("phone = ?")
+        updates.append("phone = %s")
         params.append(payload.phone.strip() or None)
     if payload.cccd is not None:
         cccd_clean = payload.cccd.strip() or None
-        updates.append("cccd = ?")
+        updates.append("cccd = %s")
         params.append(cccd_clean)
-        updates.append("cccd_masked = ?")
+        updates.append("cccd_masked = %s")
         params.append(mask_cccd(cccd_clean))
     if payload.date_of_birth is not None:
-        updates.append("date_of_birth = ?")
+        updates.append("date_of_birth = %s")
         params.append(payload.date_of_birth or None)
     if payload.gender is not None:
-        updates.append("gender = ?")
+        updates.append("gender = %s")
         params.append(payload.gender.strip().upper() or None)
     if payload.address is not None:
-        updates.append("address = ?")
+        updates.append("address = %s")
         params.append(payload.address.strip() or None)
 
     if updates:
-        updates.append("updated_at = SYSDATETIMEOFFSET()")
+        updates.append("updated_at = NOW()")
         params.append(user_id)
-        execute(conn, f"UPDATE dbo.Users SET {', '.join(updates)} WHERE user_id = ?", tuple(params), commit=True)
+        execute(conn, f"UPDATE Users SET {', '.join(updates)} WHERE user_id = %s", tuple(params), commit=True)
 
     return get_user_detail(user_id, _, conn)
 
 
-def _assign_residency_internal(conn: pyodbc.Connection, user_id: int, room_id: int | None) -> str:
+def _assign_residency_internal(conn: PgConnection, user_id: int, room_id: int | None) -> str:
     user = query_one(
         conn,
-        "SELECT user_id, full_name, phone, cccd_masked FROM dbo.Users WHERE user_id = ? AND is_deleted = 0",
+        "SELECT user_id, full_name, phone, cccd_masked FROM Users WHERE user_id = %s AND is_deleted = FALSE",
         (user_id,),
     )
     if not user:
         raise HTTPException(status_code=404, detail="Không tìm thấy cư dân.")
 
     if room_id is not None:
-        room = query_one(conn, "SELECT room_id, room_code FROM dbo.Rooms WHERE room_id = ? AND deleted_at IS NULL", (room_id,))
+        room = query_one(conn, "SELECT room_id, room_code FROM Rooms WHERE room_id = %s AND deleted_at IS NULL", (room_id,))
     else:
         room = query_one(
             conn,
-            "SELECT TOP (1) room_id, room_code FROM dbo.Rooms WHERE deleted_at IS NULL ORDER BY CASE WHEN status = N'AVAILABLE' THEN 0 ELSE 1 END, room_id ASC",
+            "SELECT room_id, room_code FROM Rooms WHERE deleted_at IS NULL ORDER BY CASE WHEN status = 'AVAILABLE' THEN 0 ELSE 1 END, room_id ASC LIMIT 1",
         )
     if not room:
         raise HTTPException(status_code=404, detail="Không tìm thấy phòng phù hợp để gán cư trú.")
@@ -282,18 +282,18 @@ def _assign_residency_internal(conn: pyodbc.Connection, user_id: int, room_id: i
     # End previous active registration for this user or room
     execute(
         conn,
-        "UPDATE dbo.RoomRegistrations SET status = N'ENDED', move_out_date = CAST(GETDATE() AS DATE) WHERE (user_id = ? OR room_id = ?) AND status IN (N'PENDING', N'ACTIVE')",
+        "UPDATE RoomRegistrations SET status = 'ENDED', move_out_date = CURRENT_DATE WHERE (user_id = %s OR room_id = %s) AND status IN ('PENDING', 'ACTIVE')",
         (user_id, room["room_id"]),
     )
     execute(
         conn,
         """
-        INSERT INTO dbo.RoomRegistrations (room_id, user_id, full_name, phone, cccd_masked, move_in_date, lease_months, status)
-        VALUES (?, ?, ?, ?, ?, CAST(GETDATE() AS DATE), 12, N'ACTIVE')
+        INSERT INTO RoomRegistrations (room_id, user_id, full_name, phone, cccd_masked, move_in_date, lease_months, status)
+        VALUES (%s, %s, %s, %s, %s, CURRENT_DATE, 12, 'ACTIVE')
         """,
         (room["room_id"], user_id, user["full_name"], user.get("phone"), user.get("cccd_masked")),
     )
-    execute(conn, "UPDATE dbo.Rooms SET status = N'REGISTERED', updated_at = SYSDATETIMEOFFSET() WHERE room_id = ?", (room["room_id"],))
+    execute(conn, "UPDATE Rooms SET status = 'REGISTERED', updated_at = NOW() WHERE room_id = %s", (room["room_id"],))
     return str(room["room_code"])
 
 
@@ -302,7 +302,7 @@ def assign_test_residency(
     user_id: int,
     payload: AssignResidencyRequest | None = None,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     room_code = _assign_residency_internal(conn, user_id, payload.room_id if payload else None)
     conn.commit()
@@ -313,17 +313,17 @@ def assign_test_residency(
 def toggle_lock_user(
     user_id: int,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
-    user = query_one(conn, "SELECT status FROM dbo.Users WHERE user_id = ? AND is_deleted = 0", (user_id,))
+    user = query_one(conn, "SELECT status FROM Users WHERE user_id = %s AND is_deleted = FALSE", (user_id,))
     if not user:
         raise HTTPException(status_code=404, detail="Không tìm thấy cư dân.")
 
     new_status = "LOCKED" if user["status"] == "ACTIVE" else "ACTIVE"
-    is_active = 1 if new_status == "ACTIVE" else 0
+    is_active = new_status == "ACTIVE"
     execute(
         conn,
-        "UPDATE dbo.Users SET status = ?, is_active = ?, updated_at = SYSDATETIMEOFFSET() WHERE user_id = ?",
+        "UPDATE Users SET status = %s, is_active = %s, updated_at = NOW() WHERE user_id = %s",
         (new_status, is_active, user_id),
         commit=True,
     )
@@ -336,17 +336,17 @@ def toggle_lock_user(
 def verify_user_email(
     user_id: int,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     affected = execute(
         conn,
         """
-        UPDATE dbo.Users
-        SET email_verified = 1,
-            status = CASE WHEN status = N'PENDING' THEN N'ACTIVE' ELSE status END,
-            is_active = CASE WHEN status = N'PENDING' THEN 1 ELSE is_active END,
-            updated_at = SYSDATETIMEOFFSET()
-        WHERE user_id = ? AND is_deleted = 0
+        UPDATE Users
+        SET email_verified = TRUE,
+            status = CASE WHEN status = 'PENDING' THEN 'ACTIVE' ELSE status END,
+            is_active = CASE WHEN status = 'PENDING' THEN TRUE ELSE is_active END,
+            updated_at = NOW()
+        WHERE user_id = %s AND is_deleted = FALSE
         """,
         (user_id,),
         commit=True,
@@ -360,15 +360,15 @@ def verify_user_email(
 def delete_user(
     user_id: int,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     affected = execute(
         conn,
         """
-        UPDATE dbo.Users
-        SET status = N'DELETED', is_active = 0, is_deleted = 1,
-            deleted_at = SYSDATETIMEOFFSET(), updated_at = SYSDATETIMEOFFSET()
-        WHERE user_id = ? AND role = N'USER' AND is_deleted = 0
+        UPDATE Users
+        SET status = 'DELETED', is_active = FALSE, is_deleted = TRUE,
+            deleted_at = NOW(), updated_at = NOW()
+        WHERE user_id = %s AND role = 'USER' AND is_deleted = FALSE
         """,
         (user_id,),
         commit=True,
@@ -383,15 +383,15 @@ def delete_user(
 def restore_user(
     user_id: int,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     affected = execute(
         conn,
         """
-        UPDATE dbo.Users
-        SET status = N'ACTIVE', is_active = 1, is_deleted = 0,
-            deleted_at = NULL, updated_at = SYSDATETIMEOFFSET()
-        WHERE user_id = ? AND role = N'USER' AND is_deleted = 1
+        UPDATE Users
+        SET status = 'ACTIVE', is_active = TRUE, is_deleted = FALSE,
+            deleted_at = NULL, updated_at = NOW()
+        WHERE user_id = %s AND role = 'USER' AND is_deleted = TRUE
         """,
         (user_id,),
         commit=True,
@@ -405,16 +405,16 @@ def restore_user(
 def bulk_action_users(
     payload: BulkActionRequest,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     ids = sorted({int(x) for x in payload.user_ids})
-    placeholders = ",".join("?" for _ in ids)
+    placeholders = ",".join("%s" for _ in ids)
     action = payload.action.upper()
 
     if action == "LOCK":
         affected = execute(
             conn,
-            f"UPDATE dbo.Users SET status = N'LOCKED', is_active = 0, updated_at = SYSDATETIMEOFFSET() WHERE user_id IN ({placeholders}) AND role = N'USER' AND is_deleted = 0",
+            f"UPDATE Users SET status = 'LOCKED', is_active = FALSE, updated_at = NOW() WHERE user_id IN ({placeholders}) AND role = 'USER' AND is_deleted = FALSE",
             tuple(ids),
             commit=True,
         )
@@ -423,14 +423,14 @@ def bulk_action_users(
     elif action == "UNLOCK":
         affected = execute(
             conn,
-            f"UPDATE dbo.Users SET status = N'ACTIVE', is_active = 1, updated_at = SYSDATETIMEOFFSET() WHERE user_id IN ({placeholders}) AND role = N'USER' AND is_deleted = 0",
+            f"UPDATE Users SET status = 'ACTIVE', is_active = TRUE, updated_at = NOW() WHERE user_id IN ({placeholders}) AND role = 'USER' AND is_deleted = FALSE",
             tuple(ids),
             commit=True,
         )
     else:
         affected = execute(
             conn,
-            f"UPDATE dbo.Users SET status = N'DELETED', is_active = 0, is_deleted = 1, deleted_at = SYSDATETIMEOFFSET(), updated_at = SYSDATETIMEOFFSET() WHERE user_id IN ({placeholders}) AND role = N'USER' AND is_deleted = 0",
+            f"UPDATE Users SET status = 'DELETED', is_active = FALSE, is_deleted = TRUE, deleted_at = NOW(), updated_at = NOW() WHERE user_id IN ({placeholders}) AND role = 'USER' AND is_deleted = FALSE",
             tuple(ids),
             commit=True,
         )

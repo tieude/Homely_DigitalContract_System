@@ -5,7 +5,7 @@ import hashlib
 import math
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-import pyodbc
+from psycopg2.extensions import connection as PgConnection
 
 from core.database import execute, get_db, query_all, query_one
 
@@ -100,17 +100,17 @@ def _add_one_month(d: date) -> date:
     return date(y, m, day)
 
 
-def _get_latest_price(conn: pyodbc.Connection, service_id: int, effective_on: date | None = None) -> float:
+def _get_latest_price(conn: PgConnection, service_id: int, effective_on: date | None = None) -> float:
     target = effective_on or date.today()
     row = query_one(
         conn,
-        "SELECT TOP (1) unit_price FROM dbo.ServicePrices WHERE service_id = ? AND effective_from <= ? ORDER BY effective_from DESC, price_id DESC",
+        "SELECT unit_price FROM ServicePrices WHERE service_id = %s AND effective_from <= %s ORDER BY effective_from DESC, price_id DESC LIMIT 1",
         (service_id, target),
     )
     if not row:
         row = query_one(
             conn,
-            "SELECT TOP (1) unit_price FROM dbo.ServicePrices WHERE service_id = ? ORDER BY effective_from ASC, price_id ASC",
+            "SELECT unit_price FROM ServicePrices WHERE service_id = %s ORDER BY effective_from ASC, price_id ASC LIMIT 1",
             (service_id,),
         )
     return float(row["unit_price"]) if row and row.get("unit_price") is not None else 0.0
@@ -137,17 +137,17 @@ def _add_duration(start_dt: datetime, billing_unit: str, duration: int) -> datet
     return start_dt.replace(year=y, month=mo, day=d)
 
 
-def cleanup_overdue_service_invoices(conn: pyodbc.Connection) -> int:
+def cleanup_overdue_service_invoices(conn: PgConnection) -> int:
     """Tự động xóa hóa đơn dịch vụ quá hạn (quá ThoiGianBatDau / ThoiGianBatDauGiaHan mà chưa thanh toán)."""
     cur = conn.cursor()
     cur.execute(
         """
         SELECT invoice_id, service_subscription_id, service_action
-        FROM dbo.Invoices
+        FROM Invoices
         WHERE service_subscription_id IS NOT NULL
-          AND status IN (N'UNPAID', N'OVERDUE')
+          AND status IN ('UNPAID', 'OVERDUE')
           AND payment_deadline IS NOT NULL
-          AND payment_deadline < SYSDATETIME()
+          AND payment_deadline < NOW()
         """
     )
     rows = cur.fetchall()
@@ -158,48 +158,49 @@ def cleanup_overdue_service_invoices(conn: pyodbc.Connection) -> int:
         if action == "RENEW_SUB":
             cur.execute(
                 """
-                UPDATE dbo.ServiceSubscriptions
-                SET pending_invoice_id = NULL, pending_renew_end_at = NULL, updated_at = SYSDATETIMEOFFSET()
-                WHERE subscription_id = ?
+                UPDATE ServiceSubscriptions
+                SET pending_invoice_id = NULL, pending_renew_end_at = NULL, updated_at = NOW()
+                WHERE subscription_id = %s
                 """,
                 (sub_id,),
             )
             cur.execute(
-                "INSERT INTO dbo.ServiceSubscriptionLogs (subscription_id, action, note) VALUES (?, N'RENEW_CANCELLED', N'Tự động hủy gia hạn do quá hạn thanh toán')",
+                "INSERT INTO ServiceSubscriptionLogs (subscription_id, action, note) VALUES (%s, 'RENEW_CANCELLED', 'Tự động hủy gia hạn do quá hạn thanh toán')",
                 (sub_id,),
             )
         else:
             cur.execute(
                 """
-                UPDATE dbo.ServiceSubscriptions
-                SET status = N'CANCELLED', pending_invoice_id = NULL, reject_reason = N'Quá hạn thanh toán trước thời gian bắt đầu', updated_at = SYSDATETIMEOFFSET()
-                WHERE subscription_id = ? AND status = N'PENDING_PAYMENT'
+                UPDATE ServiceSubscriptions
+                SET status = 'CANCELLED', pending_invoice_id = NULL, reject_reason = 'Quá hạn thanh toán trước thời gian bắt đầu', updated_at = NOW()
+                WHERE subscription_id = %s AND status = 'PENDING_PAYMENT'
                 """,
                 (sub_id,),
             )
             cur.execute(
-                "INSERT INTO dbo.ServiceSubscriptionLogs (subscription_id, action, note) VALUES (?, N'AUTO_CANCELLED', N'Tự động hủy đăng ký do quá hạn thanh toán')",
+                "INSERT INTO ServiceSubscriptionLogs (subscription_id, action, note) VALUES (%s, 'AUTO_CANCELLED', 'Tự động hủy đăng ký do quá hạn thanh toán')",
                 (sub_id,),
             )
 
-        cur.execute("UPDATE dbo.Invoices SET paid_payment_id = NULL WHERE invoice_id = ?", (inv_id,))
-        cur.execute("DELETE FROM dbo.SepayTransactions WHERE payment_id IN (SELECT payment_id FROM dbo.PaymentAttempts WHERE invoice_id = ?)", (inv_id,))
-        cur.execute("DELETE FROM dbo.PaymentAttempts WHERE invoice_id = ?", (inv_id,))
-        cur.execute("DELETE FROM dbo.InvoiceItems WHERE invoice_id = ?", (inv_id,))
-        cur.execute("DELETE FROM dbo.Invoices WHERE invoice_id = ?", (inv_id,))
+        cur.execute("UPDATE Invoices SET paid_payment_id = NULL WHERE invoice_id = %s", (inv_id,))
+        cur.execute("DELETE FROM SepayTransactions WHERE payment_id IN (SELECT payment_id FROM PaymentAttempts WHERE invoice_id = %s)", (inv_id,))
+        cur.execute("DELETE FROM PaymentAttempts WHERE invoice_id = %s", (inv_id,))
+        cur.execute("DELETE FROM InvoiceItems WHERE invoice_id = %s", (inv_id,))
+        cur.execute("DELETE FROM Invoices WHERE invoice_id = %s", (inv_id,))
 
     conn.commit()
     return len(rows)
 
 
-def generate_alnum_invoice_code(conn: pyodbc.Connection) -> str:
+def generate_alnum_invoice_code(conn: PgConnection) -> str:
     """Sinh mã hóa đơn liền mạch chỉ gồm chữ và số (HDYYYYMMDDXXXX), không dùng dấu '-' hay '_'."""
     prefix = f"HD{date.today().strftime('%Y%m%d')}"
     cur = conn.cursor()
-    row = cur.execute(
-        "SELECT TOP (1) invoice_code FROM dbo.Invoices WHERE invoice_code LIKE ? ORDER BY invoice_code DESC",
+    cur.execute(
+        "SELECT invoice_code FROM Invoices WHERE invoice_code LIKE %s ORDER BY invoice_code DESC LIMIT 1",
         (f"{prefix}%",),
-    ).fetchone()
+    )
+    row = cur.fetchone()
     seq = 1
     if row and row[0]:
         tail = str(row[0])[len(prefix):]
@@ -224,12 +225,12 @@ def _add_months(d: date, months: int) -> date:
     return date(y, mo, min(d.day, last_day))
 
 
-def ensure_fixed_services_and_monthly_invoices(conn: pyodbc.Connection, user_id: int | None = None) -> int:
+def ensure_fixed_services_and_monthly_invoices(conn: PgConnection, user_id: int | None = None) -> int:
     """Tự động kích hoạt dịch vụ cố định theo hợp đồng HieuLuc & lập hóa đơn định kỳ mỗi 1 tháng (chống trùng)."""
-    c_where = "c.status = N'HieuLuc' AND c.registration_id IS NOT NULL"
+    c_where = "c.status = 'HieuLuc' AND c.registration_id IS NOT NULL"
     c_params: list = []
     if user_id is not None:
-        c_where += " AND c.resident_id = ?"
+        c_where += " AND c.resident_id = %s"
         c_params.append(int(user_id))
 
     contracts = query_all(
@@ -237,8 +238,8 @@ def ensure_fixed_services_and_monthly_invoices(conn: pyodbc.Connection, user_id:
         f"""
         SELECT c.contract_id, c.contract_code, c.resident_id, c.room_id, c.registration_id,
                c.start_date, c.end_date, rm.room_code
-        FROM dbo.Contracts c
-        JOIN dbo.Rooms rm ON rm.room_id = c.room_id
+        FROM Contracts c
+        JOIN Rooms rm ON rm.room_id = c.room_id
         WHERE {c_where}
         """,
         tuple(c_params),
@@ -250,11 +251,11 @@ def ensure_fixed_services_and_monthly_invoices(conn: pyodbc.Connection, user_id:
         conn,
         """
         SELECT service_id, service_name, unit
-        FROM dbo.Services
+        FROM Services
         WHERE deleted_at IS NULL
-          AND status = N'ACTIVE'
-          AND (service_type = N'Fixed' OR requires_subscription = 0)
-          AND ISNULL(is_metered, 0) = 0
+          AND status = 'ACTIVE'
+          AND (service_type = 'Fixed' OR requires_subscription = FALSE)
+          AND COALESCE(is_metered, FALSE) = FALSE
         """,
     )
     if not fixed_services:
@@ -278,15 +279,17 @@ def ensure_fixed_services_and_monthly_invoices(conn: pyodbc.Connection, user_id:
             svc_name = svc["service_name"]
             svc_unit = svc.get("unit") or "Tháng"
 
-            sub_row = cur.execute(
+            cur.execute(
                 """
-                SELECT TOP (1) subscription_id, quantity, start_date
-                FROM dbo.ServiceSubscriptions
-                WHERE service_id = ? AND registration_id = ? AND user_id = ? AND status = N'ACTIVE'
+                SELECT subscription_id, quantity, start_date
+                FROM ServiceSubscriptions
+                WHERE service_id = %s AND registration_id = %s AND user_id = %s AND status = 'ACTIVE'
                 ORDER BY subscription_id DESC
+                LIMIT 1
                 """,
                 (svc_id, reg_id, uid),
-            ).fetchone()
+            )
+            sub_row = cur.fetchone()
 
             if sub_row:
                 sub_id = int(sub_row[0])
@@ -295,12 +298,12 @@ def ensure_fixed_services_and_monthly_invoices(conn: pyodbc.Connection, user_id:
             else:
                 cur.execute(
                     """
-                    INSERT INTO dbo.ServiceSubscriptions (
+                    INSERT INTO ServiceSubscriptions (
                         service_id, registration_id, user_id, quantity, status,
                         start_date, end_date, duration_value, approved_at
                     )
-                    OUTPUT INSERTED.subscription_id
-                    VALUES (?, ?, ?, 1, N'ACTIVE', ?, ?, 1, SYSDATETIMEOFFSET())
+                    VALUES (%s, %s, %s, 1, 'ACTIVE', %s, %s, 1, NOW())
+                    RETURNING subscription_id
                     """,
                     (svc_id, reg_id, uid, c_start, c_end),
                 )
@@ -319,30 +322,33 @@ def ensure_fixed_services_and_monthly_invoices(conn: pyodbc.Connection, user_id:
                 p_start = _add_months(anchor, month_idx - 1)
                 period_tag = f"[FIXED:{sub_id}:{p_start.isoformat()}]"
 
-                dup = cur.execute(
+                cur.execute(
                     """
-                    SELECT TOP (1) invoice_id
-                    FROM dbo.Invoices
-                    WHERE service_subscription_id = ?
-                      AND service_action = N'FIXED_SUB'
-                      AND note LIKE ?
+                    SELECT invoice_id
+                    FROM Invoices
+                    WHERE service_subscription_id = %s
+                      AND service_action = 'FIXED_SUB'
+                      AND note LIKE %s
+                    LIMIT 1
                     """,
                     (sub_id, f"%{period_tag}%"),
-                ).fetchone()
+                )
+                dup = cur.fetchone()
                 if not dup:
                     unit_price = _get_latest_price(conn, svc_id, p_start)
                     if unit_price > 0:
                         total_amt = round(unit_price * qty, 2)
                         b_month = p_start.replace(day=1)
-                        bc_row = cur.execute(
-                            "SELECT billing_cycle_id FROM dbo.BillingCycles WHERE billing_month = ?",
+                        cur.execute(
+                            "SELECT billing_cycle_id FROM BillingCycles WHERE billing_month = %s",
                             (b_month,),
-                        ).fetchone()
+                        )
+                        bc_row = cur.fetchone()
                         if bc_row:
                             cycle_id = int(bc_row[0])
                         else:
                             cur.execute(
-                                "INSERT INTO dbo.BillingCycles (billing_month, due_date, status) OUTPUT INSERTED.billing_cycle_id VALUES (?, ?, N'OPEN')",
+                                "INSERT INTO BillingCycles (billing_month, due_date, status) VALUES (%s, %s, 'OPEN') RETURNING billing_cycle_id",
                                 (b_month, p_end + timedelta(days=5)),
                             )
                             cycle_id = int(cur.fetchone()[0])
@@ -355,23 +361,23 @@ def ensure_fixed_services_and_monthly_invoices(conn: pyodbc.Connection, user_id:
                         )
                         cur.execute(
                             """
-                            INSERT INTO dbo.Invoices (
+                            INSERT INTO Invoices (
                                 invoice_code, room_id, registration_id, user_id, billing_cycle_id,
                                 invoice_type, status, total_amount, paid_amount, is_demo, due_date,
                                 service_subscription_id, service_action, note, created_by
                             )
-                            OUTPUT INSERTED.invoice_id
-                            VALUES (?, ?, ?, ?, ?, N'SERVICE', N'UNPAID', ?, 0, 0, ?, ?, N'FIXED_SUB', ?, ?)
+                            VALUES (%s, %s, %s, %s, %s, 'SERVICE', 'UNPAID', %s, 0, FALSE, %s, %s, 'FIXED_SUB', %s, %s)
+                            RETURNING invoice_id
                             """,
                             (inv_code, room_id, reg_id, uid, cycle_id, total_amt, p_end + timedelta(days=5), sub_id, note, uid),
                         )
                         inv_id = int(cur.fetchone()[0])
                         cur.execute(
                             """
-                            INSERT INTO dbo.InvoiceItems (
+                            INSERT INTO InvoiceItems (
                                 invoice_id, subscription_id, fee_type, description, quantity, quantity_label, unit_price, unit
                             )
-                            VALUES (?, ?, N'SERVICE', ?, ?, ?, ?, ?)
+                            VALUES (%s, %s, 'SERVICE', %s, %s, %s, %s, %s)
                             """,
                             (
                                 inv_id,
@@ -396,16 +402,16 @@ def ensure_fixed_services_and_monthly_invoices(conn: pyodbc.Connection, user_id:
 # ADMIN SERVICES
 # ============================================================================
 @router.get("/admin/services/stats")
-def admin_service_stats(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_service_stats(_: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     row = query_one(
         conn,
         """
-        SELECT COUNT_BIG(*) AS total_services,
-               SUM(CASE WHEN requires_subscription = 0 THEN 1 ELSE 0 END) AS fixed_services,
-               SUM(CASE WHEN requires_subscription = 1 THEN 1 ELSE 0 END) AS optional_services,
-               (SELECT COUNT_BIG(*) FROM dbo.ServiceSubscriptions WHERE status = N'ACTIVE') AS active_subscribers
-        FROM dbo.Services
-        WHERE deleted_at IS NULL AND status = N'ACTIVE'
+        SELECT COUNT(*) AS total_services,
+               COALESCE(SUM(CASE WHEN requires_subscription = FALSE THEN 1 ELSE 0 END), 0) AS fixed_services,
+               COALESCE(SUM(CASE WHEN requires_subscription = TRUE THEN 1 ELSE 0 END), 0) AS optional_services,
+               (SELECT COUNT(*) FROM ServiceSubscriptions WHERE status = 'ACTIVE') AS active_subscribers
+        FROM Services
+        WHERE deleted_at IS NULL AND status = 'ACTIVE'
         """,
     )
     return row or {"total_services": 0, "fixed_services": 0, "optional_services": 0, "active_subscribers": 0}
@@ -419,40 +425,41 @@ def admin_list_services(
     page: int | None = Query(None, ge=1),
     page_size: int = Query(20, ge=1, le=1000),
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     cleanup_overdue_service_invoices(conn)
     where = ["s.deleted_at IS NULL"]
     params: list = []
     if type == "OPTIONAL":
-        where.append("s.requires_subscription = 1")
+        where.append("s.requires_subscription = TRUE")
     elif type == "FIXED":
-        where.append("s.requires_subscription = 0")
+        where.append("s.requires_subscription = FALSE")
     elif type == "METERED":
-        where.append("s.is_metered = 1")
+        where.append("s.is_metered = TRUE")
     if status and status.upper() in ("ACTIVE", "INACTIVE"):
-        where.append("s.status = ?")
+        where.append("s.status = %s")
         params.append(status.upper())
     if keyword and keyword.strip():
         kw = f"%{keyword.strip()}%"
-        where.append("(s.service_name LIKE ? OR s.service_code LIKE ? OR s.description LIKE ?)")
+        where.append("(s.service_name ILIKE %s OR s.service_code ILIKE %s OR s.description ILIKE %s)")
         params.extend([kw, kw, kw])
 
     where_sql = " AND ".join(where)
     base_select = f"""
         SELECT s.service_id, s.service_code, s.service_name, s.category, s.service_type, s.billing_unit, s.requires_vehicle_plate,
                s.unit, s.description, s.is_metered, s.requires_subscription,
-               CAST(ISNULL(s.cho_phep_chon_so_luong, 0) AS BIT) AS cho_phep_chon_so_luong,
+               COALESCE(s.cho_phep_chon_so_luong, FALSE) AS cho_phep_chon_so_luong,
                s.max_slots, s.status,
-               ISNULL(p.unit_price, 0) AS unit_price, p.effective_from,
-               (SELECT COUNT_BIG(*) FROM dbo.ServiceSubscriptions sub WHERE sub.service_id = s.service_id AND sub.status = N'ACTIVE') AS subscriber_count
-        FROM dbo.Services s
-        OUTER APPLY (
-            SELECT TOP (1) unit_price, effective_from
-            FROM dbo.ServicePrices sp
+               COALESCE(p.unit_price, 0) AS unit_price, p.effective_from,
+               (SELECT COUNT(*) FROM ServiceSubscriptions sub WHERE sub.service_id = s.service_id AND sub.status = 'ACTIVE') AS subscriber_count
+        FROM Services s
+        LEFT JOIN LATERAL (
+            SELECT unit_price, effective_from
+            FROM ServicePrices sp
             WHERE sp.service_id = s.service_id
             ORDER BY sp.effective_from DESC, sp.price_id DESC
-        ) p
+            LIMIT 1
+        ) p ON TRUE
         WHERE {where_sql}
         ORDER BY s.service_id ASC
     """
@@ -460,12 +467,12 @@ def admin_list_services(
     if page is None:
         return query_all(conn, base_select, tuple(params))
 
-    total_row = query_one(conn, f"SELECT COUNT_BIG(*) AS cnt FROM dbo.Services s WHERE {where_sql}", tuple(params))
+    total_row = query_one(conn, f"SELECT COUNT(*) AS cnt FROM Services s WHERE {where_sql}", tuple(params))
     total = int((total_row or {}).get("cnt") or 0)
     offset = (page - 1) * page_size
     items = query_all(
         conn,
-        f"{base_select} OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
+        f"{base_select} OFFSET %s LIMIT %s",
         tuple(params + [offset, page_size]),
     )
     return {
@@ -481,24 +488,24 @@ def admin_list_services(
 def admin_create_service(
     payload: ServiceCreateRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     code = payload.service_code.strip().upper()
-    dup = query_one(conn, "SELECT service_id FROM dbo.Services WHERE service_code = ? AND deleted_at IS NULL", (code,))
+    dup = query_one(conn, "SELECT service_id FROM Services WHERE service_code = %s AND deleted_at IS NULL", (code,))
     if dup:
         raise HTTPException(status_code=409, detail="Mã dịch vụ đã tồn tại.")
 
-    req_sub = 1 if payload.service_type == "Option" else 0
-    req_veh = 1 if (payload.requires_vehicle_plate or payload.category == "PARKING") else 0
+    req_sub = payload.service_type == "Option"
+    req_veh = bool(payload.requires_vehicle_plate or payload.category == "PARKING")
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.Services (
+        INSERT INTO Services (
             service_code, service_name, category, service_type, billing_unit, requires_vehicle_plate,
             unit, description, is_metered, requires_subscription, cho_phep_chon_so_luong, max_slots, status
         )
-        OUTPUT INSERTED.service_id
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING service_id
         """,
         (
             code,
@@ -509,9 +516,9 @@ def admin_create_service(
             req_veh,
             payload.unit.strip(),
             payload.description,
-            1 if payload.is_metered else 0,
+            bool(payload.is_metered),
             req_sub,
-            1 if payload.cho_phep_chon_so_luong else 0,
+            bool(payload.cho_phep_chon_so_luong),
             payload.max_slots,
             payload.status,
         ),
@@ -519,7 +526,7 @@ def admin_create_service(
     svc_id = int(cur.fetchone()[0])
     eff = date(date.today().year, date.today().month, 1)
     cur.execute(
-        "INSERT INTO dbo.ServicePrices (service_id, unit_price, effective_from, created_by) VALUES (?, ?, ?, ?)",
+        "INSERT INTO ServicePrices (service_id, unit_price, effective_from, created_by) VALUES (%s, %s, %s, %s)",
         (svc_id, payload.unit_price, eff, int(admin_user["user_id"])),
     )
     conn.commit()
@@ -531,65 +538,65 @@ def admin_update_service(
     service_id: int,
     payload: ServiceUpdateRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     updates = []
     params = []
     for field in ("service_name", "category", "service_type", "billing_unit", "unit", "description", "status"):
         val = getattr(payload, field)
         if val is not None:
-            updates.append(f"{field} = ?")
+            updates.append(f"{field} = %s")
             params.append(val.strip() if isinstance(val, str) else val)
     if payload.service_type is not None:
-        updates.append("requires_subscription = ?")
-        params.append(1 if payload.service_type == "Option" else 0)
+        updates.append("requires_subscription = %s")
+        params.append(payload.service_type == "Option")
     elif payload.requires_subscription is not None:
-        updates.append("requires_subscription = ?")
-        params.append(1 if payload.requires_subscription else 0)
+        updates.append("requires_subscription = %s")
+        params.append(bool(payload.requires_subscription))
     if payload.requires_vehicle_plate is not None:
-        updates.append("requires_vehicle_plate = ?")
-        params.append(1 if payload.requires_vehicle_plate else 0)
+        updates.append("requires_vehicle_plate = %s")
+        params.append(bool(payload.requires_vehicle_plate))
     if payload.is_metered is not None:
-        updates.append("is_metered = ?")
-        params.append(1 if payload.is_metered else 0)
+        updates.append("is_metered = %s")
+        params.append(bool(payload.is_metered))
     if payload.cho_phep_chon_so_luong is not None:
-        updates.append("cho_phep_chon_so_luong = ?")
-        params.append(1 if payload.cho_phep_chon_so_luong else 0)
+        updates.append("cho_phep_chon_so_luong = %s")
+        params.append(bool(payload.cho_phep_chon_so_luong))
     if payload.max_slots is not None:
-        updates.append("max_slots = ?")
+        updates.append("max_slots = %s")
         params.append(payload.max_slots)
 
     if updates:
-        updates.append("updated_at = SYSDATETIMEOFFSET()")
+        updates.append("updated_at = NOW()")
         params.append(service_id)
-        execute(conn, f"UPDATE dbo.Services SET {', '.join(updates)} WHERE service_id = ? AND deleted_at IS NULL", tuple(params), commit=True)
+        execute(conn, f"UPDATE Services SET {', '.join(updates)} WHERE service_id = %s AND deleted_at IS NULL", tuple(params), commit=True)
 
     if payload.unit_price is not None:
         eff = _first_day_next_month() if payload.confirm_next_month_price else date(date.today().year, date.today().month, 1)
         execute(
             conn,
             """
-            MERGE dbo.ServicePrices AS target
-            USING (SELECT ? AS service_id, CAST(? AS DATE) AS effective_from) AS src
-            ON target.service_id = src.service_id AND target.effective_from = src.effective_from
-            WHEN MATCHED THEN UPDATE SET unit_price = ?, created_by = ?
-            WHEN NOT MATCHED THEN INSERT (service_id, unit_price, effective_from, created_by) VALUES (?, ?, ?, ?);
+            INSERT INTO ServicePrices (service_id, unit_price, effective_from, created_by)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (service_id, effective_from) DO UPDATE SET
+                unit_price = EXCLUDED.unit_price,
+                created_by = EXCLUDED.created_by
             """,
-            (service_id, eff, payload.unit_price, int(admin_user["user_id"]), service_id, payload.unit_price, eff, int(admin_user["user_id"])),
+            (service_id, payload.unit_price, eff, int(admin_user["user_id"])),
             commit=True,
         )
     return {"service_id": service_id, "message": "Đã cập nhật dịch vụ thành công."}
 
 
 @router.patch("/admin/services/{service_id}/toggle-status")
-def admin_toggle_service_status(service_id: int, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
-    row = query_one(conn, "SELECT status FROM dbo.Services WHERE service_id = ? AND deleted_at IS NULL", (service_id,))
+def admin_toggle_service_status(service_id: int, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
+    row = query_one(conn, "SELECT status FROM Services WHERE service_id = %s AND deleted_at IS NULL", (service_id,))
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy dịch vụ.")
     new_status = "INACTIVE" if row["status"] == "ACTIVE" else "ACTIVE"
     execute(
         conn,
-        "UPDATE dbo.Services SET status = ?, updated_at = SYSDATETIMEOFFSET() WHERE service_id = ?",
+        "UPDATE Services SET status = %s, updated_at = NOW() WHERE service_id = %s",
         (new_status, service_id),
         commit=True,
     )
@@ -597,10 +604,10 @@ def admin_toggle_service_status(service_id: int, _: dict = Depends(require_admin
 
 
 @router.delete("/admin/services/{service_id}")
-def admin_delete_service(service_id: int, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_delete_service(service_id: int, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     affected = execute(
         conn,
-        "UPDATE dbo.Services SET status = N'INACTIVE', deleted_at = SYSDATETIMEOFFSET() WHERE service_id = ? AND deleted_at IS NULL",
+        "UPDATE Services SET status = 'INACTIVE', deleted_at = NOW() WHERE service_id = %s AND deleted_at IS NULL",
         (service_id,),
         commit=True,
     )
@@ -610,33 +617,34 @@ def admin_delete_service(service_id: int, _: dict = Depends(require_admin), conn
 
 
 @router.get("/admin/services/{service_id}/subscribers")
-def admin_service_subscribers(service_id: int, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_service_subscribers(service_id: int, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     ensure_fixed_services_and_monthly_invoices(conn)
     return query_all(
         conn,
         """
         SELECT sub.subscription_id, sub.user_id, u.full_name, rm.room_code, v.license_plate,
-               sub.quantity, ISNULL(sub.duration_value, 1) AS duration_value,
-               ISNULL(p.unit_price, 0) AS unit_price,
-               ISNULL(inv.total_amount, ISNULL(p.unit_price, 0) * sub.quantity * ISNULL(sub.duration_value, 1)) AS total_amount,
+               sub.quantity, COALESCE(sub.duration_value, 1) AS duration_value,
+               COALESCE(p.unit_price, 0) AS unit_price,
+               COALESCE(inv.total_amount, COALESCE(p.unit_price, 0) * sub.quantity * COALESCE(sub.duration_value, 1)) AS total_amount,
                inv.invoice_code, inv.status AS invoice_status,
                sub.status, sub.start_date, sub.end_date, sub.start_at, sub.end_at, sub.renew_count
-        FROM dbo.ServiceSubscriptions sub
-        JOIN dbo.Users u ON u.user_id = sub.user_id
-        LEFT JOIN dbo.RoomRegistrations reg ON reg.registration_id = sub.registration_id
-        LEFT JOIN dbo.Rooms rm ON rm.room_id = reg.room_id
-        LEFT JOIN dbo.Vehicles v ON v.vehicle_id = sub.vehicle_id
-        OUTER APPLY (
-            SELECT TOP (1) unit_price FROM dbo.ServicePrices sp
-            WHERE sp.service_id = sub.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC
-        ) p
-        OUTER APPLY (
-            SELECT TOP (1) invoice_code, status, total_amount
-            FROM dbo.Invoices i
+        FROM ServiceSubscriptions sub
+        JOIN Users u ON u.user_id = sub.user_id
+        LEFT JOIN RoomRegistrations reg ON reg.registration_id = sub.registration_id
+        LEFT JOIN Rooms rm ON rm.room_id = reg.room_id
+        LEFT JOIN Vehicles v ON v.vehicle_id = sub.vehicle_id
+        LEFT JOIN LATERAL (
+            SELECT unit_price FROM ServicePrices sp
+            WHERE sp.service_id = sub.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC LIMIT 1
+        ) p ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT invoice_code, status, total_amount
+            FROM Invoices i
             WHERE i.service_subscription_id = sub.subscription_id
             ORDER BY i.invoice_id DESC
-        ) inv
-        WHERE sub.service_id = ? AND sub.status IN (N'ACTIVE', N'PENDING', N'PENDING_PAYMENT')
+            LIMIT 1
+        ) inv ON TRUE
+        WHERE sub.service_id = %s AND sub.status IN ('ACTIVE', 'PENDING', 'PENDING_PAYMENT')
         ORDER BY sub.created_at DESC
         """,
         (service_id,),
@@ -648,15 +656,15 @@ def admin_list_subscriptions(
     status: str | None = None,
     service_id: int | None = None,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     where = ["1=1"]
     params: list = []
     if status and status.upper() != "ALL":
-        where.append("sub.status = ?")
+        where.append("sub.status = %s")
         params.append(status.upper())
     if service_id is not None and service_id > 0:
-        where.append("sub.service_id = ?")
+        where.append("sub.service_id = %s")
         params.append(service_id)
 
     return query_all(
@@ -665,14 +673,14 @@ def admin_list_subscriptions(
         SELECT sub.subscription_id, sub.service_id, s.service_code, s.service_name, s.unit,
                sub.user_id, u.full_name, u.email, rm.room_id, rm.room_code, v.license_plate,
                sub.quantity, sub.status, sub.start_date, sub.end_date, sub.renew_count, sub.reject_reason, sub.requested_at
-        FROM dbo.ServiceSubscriptions sub
-        JOIN dbo.Services s ON s.service_id = sub.service_id
-        JOIN dbo.Users u ON u.user_id = sub.user_id
-        LEFT JOIN dbo.RoomRegistrations reg ON reg.registration_id = sub.registration_id
-        LEFT JOIN dbo.Rooms rm ON rm.room_id = reg.room_id
-        LEFT JOIN dbo.Vehicles v ON v.vehicle_id = sub.vehicle_id
+        FROM ServiceSubscriptions sub
+        JOIN Services s ON s.service_id = sub.service_id
+        JOIN Users u ON u.user_id = sub.user_id
+        LEFT JOIN RoomRegistrations reg ON reg.registration_id = sub.registration_id
+        LEFT JOIN Rooms rm ON rm.room_id = reg.room_id
+        LEFT JOIN Vehicles v ON v.vehicle_id = sub.vehicle_id
         WHERE {' AND '.join(where)}
-        ORDER BY CASE WHEN sub.status = N'PENDING' THEN 0 ELSE 1 END, sub.created_at DESC
+        ORDER BY CASE WHEN sub.status = 'PENDING' THEN 0 ELSE 1 END, sub.created_at DESC
         """,
         tuple(params),
     )
@@ -682,14 +690,14 @@ def admin_list_subscriptions(
 def admin_approve_subscription(
     subscription_id: int,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     affected = execute(
         conn,
         """
-        UPDATE dbo.ServiceSubscriptions
-        SET status = N'ACTIVE', approved_by = ?, approved_at = SYSDATETIMEOFFSET(), updated_at = SYSDATETIMEOFFSET()
-        WHERE subscription_id = ? AND status = N'PENDING'
+        UPDATE ServiceSubscriptions
+        SET status = 'ACTIVE', approved_by = %s, approved_at = NOW(), updated_at = NOW()
+        WHERE subscription_id = %s AND status = 'PENDING'
         """,
         (int(admin_user["user_id"]), subscription_id),
         commit=True,
@@ -698,7 +706,7 @@ def admin_approve_subscription(
         raise HTTPException(status_code=404, detail="Không tìm thấy đăng ký dịch vụ đang chờ duyệt.")
     execute(
         conn,
-        "INSERT INTO dbo.ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (?, N'APPROVED', ?, N'Admin duyệt đăng ký dịch vụ')",
+        "INSERT INTO ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (%s, 'APPROVED', %s, 'Admin duyệt đăng ký dịch vụ')",
         (subscription_id, int(admin_user["user_id"])),
         commit=True,
     )
@@ -710,14 +718,14 @@ def admin_reject_subscription(
     subscription_id: int,
     payload: RejectSubscriptionRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     affected = execute(
         conn,
         """
-        UPDATE dbo.ServiceSubscriptions
-        SET status = N'REJECTED', reject_reason = ?, approved_by = ?, approved_at = SYSDATETIMEOFFSET(), updated_at = SYSDATETIMEOFFSET()
-        WHERE subscription_id = ? AND status = N'PENDING'
+        UPDATE ServiceSubscriptions
+        SET status = 'REJECTED', reject_reason = %s, approved_by = %s, approved_at = NOW(), updated_at = NOW()
+        WHERE subscription_id = %s AND status = 'PENDING'
         """,
         (payload.reason.strip(), int(admin_user["user_id"]), subscription_id),
         commit=True,
@@ -726,7 +734,7 @@ def admin_reject_subscription(
         raise HTTPException(status_code=404, detail="Không tìm thấy đăng ký đang chờ duyệt.")
     execute(
         conn,
-        "INSERT INTO dbo.ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (?, N'REJECTED', ?, ?)",
+        "INSERT INTO ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (%s, 'REJECTED', %s, %s)",
         (subscription_id, int(admin_user["user_id"]), payload.reason.strip()),
         commit=True,
     )
@@ -737,11 +745,11 @@ def admin_reject_subscription(
 def admin_assign_room_service(
     payload: AssignRoomServiceRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     reg = query_one(
         conn,
-        "SELECT TOP (1) registration_id, user_id FROM dbo.RoomRegistrations WHERE room_id = ? AND status = N'ACTIVE' ORDER BY registration_id DESC",
+        "SELECT registration_id, user_id FROM RoomRegistrations WHERE room_id = %s AND status = 'ACTIVE' ORDER BY registration_id DESC LIMIT 1",
         (payload.room_id,),
     )
     if not reg:
@@ -751,9 +759,9 @@ def admin_assign_room_service(
         affected = execute(
             conn,
             """
-            UPDATE dbo.ServiceSubscriptions
-            SET status = N'CANCELLED', cancelled_at = SYSDATETIMEOFFSET(), updated_at = SYSDATETIMEOFFSET()
-            WHERE service_id = ? AND registration_id = ? AND status IN (N'ACTIVE', N'PENDING')
+            UPDATE ServiceSubscriptions
+            SET status = 'CANCELLED', cancelled_at = NOW(), updated_at = NOW()
+            WHERE service_id = %s AND registration_id = %s AND status IN ('ACTIVE', 'PENDING')
             """,
             (payload.service_id, reg["registration_id"]),
             commit=True,
@@ -764,7 +772,7 @@ def admin_assign_room_service(
 
     existing = query_one(
         conn,
-        "SELECT subscription_id FROM dbo.ServiceSubscriptions WHERE service_id = ? AND registration_id = ? AND status IN (N'ACTIVE', N'PENDING')",
+        "SELECT subscription_id FROM ServiceSubscriptions WHERE service_id = %s AND registration_id = %s AND status IN ('ACTIVE', 'PENDING')",
         (payload.service_id, reg["registration_id"]),
     )
     if existing:
@@ -775,13 +783,14 @@ def admin_assign_room_service(
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.ServiceSubscriptions (service_id, registration_id, user_id, quantity, status, start_date, end_date, approved_by, approved_at)
-        OUTPUT INSERTED.subscription_id
-        VALUES (?, ?, ?, ?, N'ACTIVE', ?, ?, ?, SYSDATETIMEOFFSET())
+        INSERT INTO ServiceSubscriptions (service_id, registration_id, user_id, quantity, status, start_date, end_date, approved_by, approved_at)
+        VALUES (%s, %s, %s, %s, 'ACTIVE', %s, %s, %s, NOW())
+        RETURNING subscription_id
         """,
         (payload.service_id, reg["registration_id"], reg["user_id"], payload.quantity, start_d, end_d, int(admin_user["user_id"])),
     )
     sub_id = int(cur.fetchone()[0])
+    cur.close()
     conn.commit()
     return {"subscription_id": sub_id, "message": "Đã gán dịch vụ cho căn hộ thành công."}
 
@@ -792,60 +801,60 @@ def admin_list_meter_readings(
     service_id: int | None = None,
     billing_cycle_id: int | None = None,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     where = ["1=1"]
     params: list = []
     if room_id:
-        where.append("mr.room_id = ?")
+        where.append("mr.room_id = %s")
         params.append(room_id)
     if service_id:
-        where.append("mr.service_id = ?")
+        where.append("mr.service_id = %s")
         params.append(service_id)
     if billing_cycle_id:
-        where.append("mr.billing_cycle_id = ?")
+        where.append("mr.billing_cycle_id = %s")
         params.append(billing_cycle_id)
 
     items = query_all(
         conn,
         f"""
         SELECT mr.reading_id, mr.room_id, r.room_code, mr.service_id, s.service_code, s.service_name, s.unit,
-               mr.billing_cycle_id, FORMAT(bc.billing_month, 'MM/yyyy') AS period_label,
+               mr.billing_cycle_id, TO_CHAR(bc.billing_month, 'MM/YYYY') AS period_label,
                mr.previous_index, mr.current_index, mr.usage_amount,
-               ISNULL(mr.total_amount, mr.usage_amount * ISNULL(p.unit_price, 0)) AS total_amount,
+               COALESCE(mr.total_amount, mr.usage_amount * COALESCE(p.unit_price, 0)) AS total_amount,
                mr.note, u.full_name AS recorded_by_name, mr.created_at
-        FROM dbo.MeterReadings mr
-        JOIN dbo.Rooms r ON r.room_id = mr.room_id
-        JOIN dbo.Services s ON s.service_id = mr.service_id
-        JOIN dbo.BillingCycles bc ON bc.billing_cycle_id = mr.billing_cycle_id
-        LEFT JOIN dbo.Users u ON u.user_id = mr.recorded_by
-        OUTER APPLY (
-            SELECT TOP (1) unit_price FROM dbo.ServicePrices sp
-            WHERE sp.service_id = s.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC
-        ) p
+        FROM MeterReadings mr
+        JOIN Rooms r ON r.room_id = mr.room_id
+        JOIN Services s ON s.service_id = mr.service_id
+        JOIN BillingCycles bc ON bc.billing_cycle_id = mr.billing_cycle_id
+        LEFT JOIN Users u ON u.user_id = mr.recorded_by
+        LEFT JOIN LATERAL (
+            SELECT unit_price FROM ServicePrices sp
+            WHERE sp.service_id = s.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC LIMIT 1
+        ) p ON TRUE
         WHERE {' AND '.join(where)}
         ORDER BY bc.billing_month DESC, r.room_code ASC, s.service_id ASC
         """,
         tuple(params),
     )
-    rooms = query_all(conn, "SELECT room_id, room_code, status, current_occupants FROM dbo.Rooms WHERE deleted_at IS NULL AND current_occupants > 0 ORDER BY room_code ASC")
+    rooms = query_all(conn, "SELECT room_id, room_code, status, current_occupants FROM Rooms WHERE deleted_at IS NULL AND current_occupants > 0 ORDER BY room_code ASC")
     metered_services = query_all(
         conn,
         """
-        SELECT s.service_id, s.service_code, s.service_name, s.unit, ISNULL(p.unit_price, 0) AS unit_price
-        FROM dbo.Services s
-        OUTER APPLY (
-            SELECT TOP (1) unit_price FROM dbo.ServicePrices sp
-            WHERE sp.service_id = s.service_id AND sp.effective_from <= CAST(GETDATE() AS DATE)
-            ORDER BY sp.effective_from DESC, sp.price_id DESC
-        ) p
-        WHERE s.deleted_at IS NULL AND s.is_metered = 1
+        SELECT s.service_id, s.service_code, s.service_name, s.unit, COALESCE(p.unit_price, 0) AS unit_price
+        FROM Services s
+        LEFT JOIN LATERAL (
+            SELECT unit_price FROM ServicePrices sp
+            WHERE sp.service_id = s.service_id AND sp.effective_from <= CURRENT_DATE
+            ORDER BY sp.effective_from DESC, sp.price_id DESC LIMIT 1
+        ) p ON TRUE
+        WHERE s.deleted_at IS NULL AND s.is_metered = TRUE
         ORDER BY s.service_id ASC
         """,
     )
     cycles = query_all(
         conn,
-        "SELECT billing_cycle_id, FORMAT(billing_month, 'MM/yyyy') AS period_label, billing_month, status FROM dbo.BillingCycles ORDER BY billing_month DESC",
+        "SELECT billing_cycle_id, TO_CHAR(billing_month, 'MM/YYYY') AS period_label, billing_month, status FROM BillingCycles ORDER BY billing_month DESC",
     )
     return {"items": items, "rooms": rooms, "metered_services": metered_services, "billing_cycles": cycles}
 
@@ -854,7 +863,7 @@ def admin_list_meter_readings(
 def record_meter_reading(
     payload: MeterReadingRequest,
     admin_user: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     if payload.current_index < payload.previous_index:
         raise HTTPException(status_code=400, detail="Chỉ số mới phải lớn hơn hoặc bằng chỉ số cũ.")
@@ -865,26 +874,27 @@ def record_meter_reading(
         if len(parts) != 2:
             raise HTTPException(status_code=400, detail="Kỳ ghi phải có định dạng MM/yyyy (VD: 11/2026).")
         month_date = date(int(parts[1]), int(parts[0]), 1)
-        cyc = query_one(conn, "SELECT billing_cycle_id FROM dbo.BillingCycles WHERE billing_month = ?", (month_date,))
+        cyc = query_one(conn, "SELECT billing_cycle_id FROM BillingCycles WHERE billing_month = %s", (month_date,))
         if cyc:
             cycle_id = int(cyc["billing_cycle_id"])
         else:
             due = date(month_date.year + (1 if month_date.month == 12 else 0), 1 if month_date.month == 12 else month_date.month + 1, 15)
             cur_c = conn.cursor()
             cur_c.execute(
-                "INSERT INTO dbo.BillingCycles (billing_month, due_date, status) OUTPUT INSERTED.billing_cycle_id VALUES (?, ?, N'OPEN')",
+                "INSERT INTO BillingCycles (billing_month, due_date, status) VALUES (%s, %s, 'OPEN') RETURNING billing_cycle_id",
                 (month_date, due),
             )
             cycle_id = int(cur_c.fetchone()[0])
+            cur_c.close()
 
     if not cycle_id:
         raise HTTPException(status_code=400, detail="Vui lòng chọn kỳ ghi chỉ số.")
 
-    room_row = query_one(conn, "SELECT room_id, current_occupants FROM dbo.Rooms WHERE room_id = ? AND deleted_at IS NULL", (payload.room_id,))
+    room_row = query_one(conn, "SELECT room_id, current_occupants FROM Rooms WHERE room_id = %s AND deleted_at IS NULL", (payload.room_id,))
     if not room_row or int(room_row.get("current_occupants") or 0) <= 0:
         raise HTTPException(status_code=400, detail="Chỉ ghi chỉ số điện/nước cho phòng đang có người ở (SoNguoiHienTai > 0).")
 
-    cyc_row = query_one(conn, "SELECT billing_month FROM dbo.BillingCycles WHERE billing_cycle_id = ?", (cycle_id,))
+    cyc_row = query_one(conn, "SELECT billing_month FROM BillingCycles WHERE billing_cycle_id = %s", (cycle_id,))
     eff_month = cyc_row["billing_month"] if cyc_row and cyc_row.get("billing_month") else date.today()
     if isinstance(eff_month, str):
         eff_month = date.fromisoformat(eff_month[:10])
@@ -896,16 +906,17 @@ def record_meter_reading(
     execute(
         conn,
         """
-        MERGE dbo.MeterReadings AS target
-        USING (SELECT ? AS room_id, ? AS service_id, ? AS billing_cycle_id) AS src
-        ON target.room_id = src.room_id AND target.service_id = src.service_id AND target.billing_cycle_id = src.billing_cycle_id
-        WHEN MATCHED THEN UPDATE SET previous_index = ?, current_index = ?, total_amount = ?, note = ?, recorded_by = ?
-        WHEN NOT MATCHED THEN INSERT (room_id, service_id, billing_cycle_id, previous_index, current_index, total_amount, note, recorded_by)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        INSERT INTO MeterReadings (room_id, service_id, billing_cycle_id, previous_index, current_index, total_amount, note, recorded_by)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (room_id, service_id, billing_cycle_id)
+        DO UPDATE SET
+            previous_index = EXCLUDED.previous_index,
+            current_index = EXCLUDED.current_index,
+            total_amount = EXCLUDED.total_amount,
+            note = EXCLUDED.note,
+            recorded_by = EXCLUDED.recorded_by
         """,
         (
-            payload.room_id, payload.service_id, cycle_id,
-            payload.previous_index, payload.current_index, total_amount, payload.note, int(admin_user["user_id"]),
             payload.room_id, payload.service_id, cycle_id,
             payload.previous_index, payload.current_index, total_amount, payload.note, int(admin_user["user_id"]),
         ),
@@ -917,24 +928,25 @@ def record_meter_reading(
 # ============================================================================
 # USER SERVICES
 # ============================================================================
-def _get_user_active_contract(conn: pyodbc.Connection, uid: int) -> dict | None:
+def _get_user_active_contract(conn: PgConnection, uid: int) -> dict | None:
     """Trả về hợp đồng HieuLuc còn thời hạn của cư dân (nếu có)."""
     return query_one(
         conn,
         """
-        SELECT TOP (1) contract_id, room_id, registration_id, start_date, end_date, status
-        FROM dbo.Contracts
-        WHERE resident_id = ?
-          AND status = N'HieuLuc'
-          AND end_date >= CAST(GETDATE() AS DATE)
+        SELECT contract_id, room_id, registration_id, start_date, end_date, status
+        FROM Contracts
+        WHERE resident_id = %s
+          AND status = 'HieuLuc'
+          AND end_date >= CURRENT_DATE
         ORDER BY contract_id DESC
+        LIMIT 1
         """,
         (uid,),
     )
 
 
 @router.get("/user/services/stats")
-def user_service_stats(current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def user_service_stats(current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     uid = int(current_user["user_id"])
     active_contract = _get_user_active_contract(conn, uid)
     if not active_contract:
@@ -954,26 +966,26 @@ def user_service_stats(current_user: dict = Depends(get_current_user), conn: pyo
     subs = query_all(
         conn,
         """
-        SELECT sub.status, sub.quantity, sub.end_date, ISNULL(p.unit_price, 0) AS unit_price
-        FROM dbo.ServiceSubscriptions sub
-        OUTER APPLY (
-            SELECT TOP (1) unit_price FROM dbo.ServicePrices sp
-            WHERE sp.service_id = sub.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC
-        ) p
-        WHERE sub.user_id = ?
+        SELECT sub.status, sub.quantity, sub.end_date, COALESCE(p.unit_price, 0) AS unit_price
+        FROM ServiceSubscriptions sub
+        LEFT JOIN LATERAL (
+            SELECT unit_price FROM ServicePrices sp
+            WHERE sp.service_id = sub.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC LIMIT 1
+        ) p ON TRUE
+        WHERE sub.user_id = %s
         """,
         (uid,),
     )
     fixed = query_all(
         conn,
         """
-        SELECT s.service_id, s.is_metered, ISNULL(p.unit_price, 0) AS unit_price
-        FROM dbo.Services s
-        OUTER APPLY (
-            SELECT TOP (1) unit_price FROM dbo.ServicePrices sp
-            WHERE sp.service_id = s.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC
-        ) p
-        WHERE s.deleted_at IS NULL AND s.status = N'ACTIVE' AND s.requires_subscription = 0
+        SELECT s.service_id, s.is_metered, COALESCE(p.unit_price, 0) AS unit_price
+        FROM Services s
+        LEFT JOIN LATERAL (
+            SELECT unit_price FROM ServicePrices sp
+            WHERE sp.service_id = s.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC LIMIT 1
+        ) p ON TRUE
+        WHERE s.deleted_at IS NULL AND s.status = 'ACTIVE' AND s.requires_subscription = FALSE
         """,
     )
     today = date.today()
@@ -1002,7 +1014,7 @@ def user_service_stats(current_user: dict = Depends(get_current_user), conn: pyo
 
 
 @router.get("/user/services/available")
-def user_available_services(current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def user_available_services(current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     cleanup_overdue_service_invoices(conn)
     uid = int(current_user["user_id"])
     active_contract = _get_user_active_contract(conn, uid)
@@ -1018,27 +1030,27 @@ def user_available_services(current_user: dict = Depends(get_current_user), conn
         """
         SELECT s.service_id, s.service_code, s.service_name, s.category, s.service_type, s.billing_unit, s.requires_vehicle_plate,
                s.unit, s.description, s.is_metered, s.requires_subscription,
-               CAST(ISNULL(s.cho_phep_chon_so_luong, 0) AS BIT) AS cho_phep_chon_so_luong,
+               COALESCE(s.cho_phep_chon_so_luong, FALSE) AS cho_phep_chon_so_luong,
                s.status,
-               ISNULL(p.unit_price, 0) AS unit_price,
+               COALESCE(p.unit_price, 0) AS unit_price,
                CASE WHEN s.max_slots IS NULL THEN 999
-                    ELSE CASE WHEN s.max_slots - ISNULL(act.cnt, 0) < 0 THEN 0 ELSE s.max_slots - ISNULL(act.cnt, 0) END
+                    ELSE CASE WHEN s.max_slots - COALESCE(act.cnt, 0) < 0 THEN 0 ELSE s.max_slots - COALESCE(act.cnt, 0) END
                END AS available_slots,
                CASE WHEN EXISTS (
-                   SELECT 1 FROM dbo.ServiceSubscriptions my
-                   WHERE my.service_id = s.service_id AND my.user_id = ? AND my.status IN (N'ACTIVE', N'PENDING', N'PENDING_PAYMENT')
+                   SELECT 1 FROM ServiceSubscriptions my
+                   WHERE my.service_id = s.service_id AND my.user_id = %s AND my.status IN ('ACTIVE', 'PENDING', 'PENDING_PAYMENT')
                ) THEN 1 ELSE 0 END AS is_subscribed
-        FROM dbo.Services s
-        OUTER APPLY (
-            SELECT TOP (1) unit_price FROM dbo.ServicePrices sp
-            WHERE sp.service_id = s.service_id AND sp.effective_from <= CAST(GETDATE() AS DATE)
-            ORDER BY sp.effective_from DESC, sp.price_id DESC
-        ) p
-        OUTER APPLY (
-            SELECT COUNT(*) AS cnt FROM dbo.ServiceSubscriptions sub
-            WHERE sub.service_id = s.service_id AND sub.status = N'ACTIVE'
-        ) act
-        WHERE s.deleted_at IS NULL AND s.status = N'ACTIVE'
+        FROM Services s
+        LEFT JOIN LATERAL (
+            SELECT unit_price FROM ServicePrices sp
+            WHERE sp.service_id = s.service_id AND sp.effective_from <= CURRENT_DATE
+            ORDER BY sp.effective_from DESC, sp.price_id DESC LIMIT 1
+        ) p ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*) AS cnt FROM ServiceSubscriptions sub
+            WHERE sub.service_id = s.service_id AND sub.status = 'ACTIVE'
+        ) act ON TRUE
+        WHERE s.deleted_at IS NULL AND s.status = 'ACTIVE'
         ORDER BY s.service_id ASC
         """,
         (uid,),
@@ -1055,7 +1067,7 @@ def user_list_subscriptions(
     status: str | None = None,
     keyword: str | None = None,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     cleanup_overdue_service_invoices(conn)
     uid = int(current_user["user_id"])
@@ -1064,39 +1076,39 @@ def user_list_subscriptions(
         return []
 
     ensure_fixed_services_and_monthly_invoices(conn, uid)
-    where = ["sub.user_id = ?"]
+    where = ["sub.user_id = %s"]
     params: list = [uid]
     if status and status.upper() != "ALL":
-        where.append("sub.status = ?")
+        where.append("sub.status = %s")
         params.append(status.upper())
     if keyword and keyword.strip():
         kw = f"%{keyword.strip()}%"
-        where.append("(s.service_name LIKE ? OR s.service_code LIKE ?)")
+        where.append("(s.service_name ILIKE %s OR s.service_code ILIKE %s)")
         params.extend([kw, kw])
 
     optional_rows = query_all(
         conn,
         f"""
         SELECT sub.subscription_id, sub.service_id, s.service_code, s.service_name, s.category, s.service_type, s.billing_unit, s.requires_vehicle_plate, s.unit, s.description,
-               ISNULL(p.unit_price, 0) AS unit_price, sub.quantity, ISNULL(sub.duration_value, 1) AS duration_value,
-               ISNULL(inv.total_amount, ISNULL(p.unit_price, 0) * sub.quantity * ISNULL(sub.duration_value, 1)) AS total_amount,
+               COALESCE(p.unit_price, 0) AS unit_price, sub.quantity, COALESCE(sub.duration_value, 1) AS duration_value,
+               COALESCE(inv.total_amount, COALESCE(p.unit_price, 0) * sub.quantity * COALESCE(sub.duration_value, 1)) AS total_amount,
                inv.invoice_code, inv.status AS invoice_status,
                sub.status, sub.start_date, sub.end_date, sub.start_at, sub.end_at, sub.renew_count, sub.reject_reason, sub.requested_at, v.license_plate,
-               CASE WHEN s.service_type = N'Fixed' OR s.requires_subscription = 0 THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END AS is_fixed,
-               CASE WHEN sub.status IN (N'PENDING', N'PENDING_PAYMENT', N'ACTIVE') AND NOT (s.service_type = N'Fixed' OR s.requires_subscription = 0) THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END AS can_cancel
-        FROM dbo.ServiceSubscriptions sub
-        JOIN dbo.Services s ON s.service_id = sub.service_id
-        LEFT JOIN dbo.Vehicles v ON v.vehicle_id = sub.vehicle_id
-        OUTER APPLY (
-            SELECT TOP (1) unit_price FROM dbo.ServicePrices sp
-            WHERE sp.service_id = s.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC
-        ) p
-        OUTER APPLY (
-            SELECT TOP (1) invoice_code, status, total_amount
-            FROM dbo.Invoices i
+               CASE WHEN s.service_type = 'Fixed' OR s.requires_subscription = FALSE THEN TRUE ELSE FALSE END AS is_fixed,
+               CASE WHEN sub.status IN ('PENDING', 'PENDING_PAYMENT', 'ACTIVE') AND NOT (s.service_type = 'Fixed' OR s.requires_subscription = FALSE) THEN TRUE ELSE FALSE END AS can_cancel
+        FROM ServiceSubscriptions sub
+        JOIN Services s ON s.service_id = sub.service_id
+        LEFT JOIN Vehicles v ON v.vehicle_id = sub.vehicle_id
+        LEFT JOIN LATERAL (
+            SELECT unit_price FROM ServicePrices sp
+            WHERE sp.service_id = s.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC LIMIT 1
+        ) p ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT invoice_code, status, total_amount
+            FROM Invoices i
             WHERE i.service_subscription_id = sub.subscription_id
-            ORDER BY i.invoice_id DESC
-        ) inv
+            ORDER BY i.invoice_id DESC LIMIT 1
+        ) inv ON TRUE
         WHERE {' AND '.join(where)}
         ORDER BY sub.created_at DESC
         """,
@@ -1109,29 +1121,29 @@ def user_list_subscriptions(
         c_end = str(active_contract["end_date"])[:10] if active_contract.get("end_date") else None
         fixed_where = [
             "s.deleted_at IS NULL",
-            "s.status = N'ACTIVE'",
-            "s.requires_subscription = 0",
-            "NOT EXISTS (SELECT 1 FROM dbo.ServiceSubscriptions ex WHERE ex.service_id = s.service_id AND ex.user_id = ? AND ex.status = N'ACTIVE')",
+            "s.status = 'ACTIVE'",
+            "s.requires_subscription = FALSE",
+            "NOT EXISTS (SELECT 1 FROM ServiceSubscriptions ex WHERE ex.service_id = s.service_id AND ex.user_id = %s AND ex.status = 'ACTIVE')",
         ]
         fixed_params: list = [c_start, c_end, uid]
         if keyword and keyword.strip():
             kw = f"%{keyword.strip()}%"
-            fixed_where.append("(s.service_name LIKE ? OR s.service_code LIKE ?)")
+            fixed_where.append("(s.service_name ILIKE %s OR s.service_code ILIKE %s)")
             fixed_params.extend([kw, kw])
         fixed_rows = query_all(
             conn,
             f"""
-            SELECT CAST(0 AS BIGINT) AS subscription_id, s.service_id, s.service_code, s.service_name, s.category, s.service_type, s.billing_unit, s.requires_vehicle_plate, s.unit, s.description,
-                   ISNULL(p.unit_price, 0) AS unit_price, 1 AS quantity, 1 AS duration_value, ISNULL(p.unit_price, 0) AS total_amount,
-                   NULL AS invoice_code, NULL AS invoice_status, N'ACTIVE' AS status,
-                   ? AS start_date, ? AS end_date, NULL AS start_at, NULL AS end_at, 0 AS renew_count, NULL AS reject_reason,
+            SELECT 0::BIGINT AS subscription_id, s.service_id, s.service_code, s.service_name, s.category, s.service_type, s.billing_unit, s.requires_vehicle_plate, s.unit, s.description,
+                   COALESCE(p.unit_price, 0) AS unit_price, 1 AS quantity, 1 AS duration_value, COALESCE(p.unit_price, 0) AS total_amount,
+                   NULL AS invoice_code, NULL AS invoice_status, 'ACTIVE' AS status,
+                   %s AS start_date, %s AS end_date, NULL AS start_at, NULL AS end_at, 0 AS renew_count, NULL AS reject_reason,
                    NULL AS requested_at, NULL AS license_plate,
-                   CAST(1 AS BIT) AS is_fixed, CAST(0 AS BIT) AS can_cancel
-            FROM dbo.Services s
-            OUTER APPLY (
-                SELECT TOP (1) unit_price, effective_from FROM dbo.ServicePrices sp
-                WHERE sp.service_id = s.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC
-            ) p
+                   TRUE AS is_fixed, FALSE AS can_cancel
+            FROM Services s
+            LEFT JOIN LATERAL (
+                SELECT unit_price, effective_from FROM ServicePrices sp
+                WHERE sp.service_id = s.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC LIMIT 1
+            ) p ON TRUE
             WHERE {' AND '.join(fixed_where)}
             ORDER BY s.service_id ASC
             """,
@@ -1145,7 +1157,7 @@ def user_list_subscriptions(
 def user_create_subscription(
     payload: SubscriptionCreateRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     cleanup_overdue_service_invoices(conn)
     uid = int(current_user["user_id"])
@@ -1154,7 +1166,7 @@ def user_create_subscription(
         raise HTTPException(status_code=403, detail="Bạn chưa có phòng (chưa có hợp đồng có hiệu lực) để đăng ký dịch vụ.")
     reg = query_one(
         conn,
-        "SELECT TOP (1) registration_id, room_id FROM dbo.RoomRegistrations WHERE user_id = ? AND status = N'ACTIVE' ORDER BY registration_id DESC",
+        "SELECT registration_id, room_id FROM RoomRegistrations WHERE user_id = %s AND status = 'ACTIVE' ORDER BY registration_id DESC LIMIT 1",
         (uid,),
     )
     if not reg:
@@ -1162,7 +1174,7 @@ def user_create_subscription(
 
     svc = query_one(
         conn,
-        "SELECT service_id, service_name, category, service_type, billing_unit, requires_vehicle_plate, requires_subscription, ISNULL(cho_phep_chon_so_luong, 0) AS cho_phep_chon_so_luong, status FROM dbo.Services WHERE service_id = ? AND deleted_at IS NULL",
+        "SELECT service_id, service_name, category, service_type, billing_unit, requires_vehicle_plate, requires_subscription, COALESCE(cho_phep_chon_so_luong, FALSE) AS cho_phep_chon_so_luong, status FROM Services WHERE service_id = %s AND deleted_at IS NULL",
         (payload.service_id,),
     )
     if not svc or svc["status"] != "ACTIVE":
@@ -1172,7 +1184,7 @@ def user_create_subscription(
 
     dup = query_one(
         conn,
-        "SELECT subscription_id FROM dbo.ServiceSubscriptions WHERE user_id = ? AND service_id = ? AND status IN (N'ACTIVE', N'PENDING', N'PENDING_PAYMENT')",
+        "SELECT subscription_id FROM ServiceSubscriptions WHERE user_id = %s AND service_id = %s AND status IN ('ACTIVE', 'PENDING', 'PENDING_PAYMENT')",
         (uid, payload.service_id),
     )
     if dup:
@@ -1188,26 +1200,28 @@ def user_create_subscription(
     vehicle_id = None
     if needs_plate and has_plate:
         plate = payload.license_plate.strip().upper()
-        veh = query_one(conn, "SELECT vehicle_id FROM dbo.Vehicles WHERE license_plate = ?", (plate,))
+        veh = query_one(conn, "SELECT vehicle_id FROM Vehicles WHERE license_plate = %s", (plate,))
         if veh:
             vehicle_id = veh["vehicle_id"]
         else:
             cur_v = conn.cursor()
             cur_v.execute(
-                "INSERT INTO dbo.Vehicles (user_id, license_plate, vehicle_type, status) OUTPUT INSERTED.vehicle_id VALUES (?, ?, N'MOTORBIKE', N'ACTIVE')",
+                "INSERT INTO Vehicles (user_id, license_plate, vehicle_type, status) VALUES (%s, %s, 'MOTORBIKE', 'ACTIVE') RETURNING vehicle_id",
                 (uid, plate),
             )
             vehicle_id = int(cur_v.fetchone()[0])
+            cur_v.close()
 
     sig_id = None
     if payload.signature_base64:
         sig_hash = hashlib.sha256(payload.signature_base64.encode("utf-8")).hexdigest()
         cur_s = conn.cursor()
         cur_s.execute(
-            "INSERT INTO dbo.DigitalSignatures (user_id, purpose, signature_base64, signature_hash) OUTPUT INSERTED.signature_id VALUES (?, N'SERVICE_SUBSCRIPTION', ?, ?)",
+            "INSERT INTO DigitalSignatures (user_id, purpose, signature_base64, signature_hash) VALUES (%s, 'SERVICE_SUBSCRIPTION', %s, %s) RETURNING signature_id",
             (uid, payload.signature_base64, sig_hash),
         )
         sig_id = int(cur_s.fetchone()[0])
+        cur_s.close()
 
     raw_start = payload.start_at or payload.start_date
     start_dt = _parse_datetime_flex(raw_start) if raw_start else (datetime.now() + timedelta(days=1)).replace(microsecond=0)
@@ -1220,12 +1234,12 @@ def user_create_subscription(
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.ServiceSubscriptions (
+        INSERT INTO ServiceSubscriptions (
             service_id, registration_id, user_id, vehicle_id, quantity, status,
             start_date, end_date, start_at, end_at, duration_value, signature_id
         )
-        OUTPUT INSERTED.subscription_id
-        VALUES (?, ?, ?, ?, ?, N'PENDING_PAYMENT', ?, ?, ?, ?, ?, ?)
+        VALUES (%s, %s, %s, %s, %s, 'PENDING_PAYMENT', %s, %s, %s, %s, %s, %s)
+        RETURNING subscription_id
         """,
         (payload.service_id, reg["registration_id"], uid, vehicle_id, qty, start_dt.date(), end_dt.date(), start_dt, end_dt, payload.duration, sig_id),
     )
@@ -1233,13 +1247,13 @@ def user_create_subscription(
 
     # Tạo hóa đơn dịch vụ (ChuaThanhToan) với HanThanhToan trước ThoiGianBatDau
     b_month = start_dt.date().replace(day=1)
-    cur.execute("SELECT billing_cycle_id FROM dbo.BillingCycles WHERE billing_month = ?", (b_month,))
+    cur.execute("SELECT billing_cycle_id FROM BillingCycles WHERE billing_month = %s", (b_month,))
     bc_row = cur.fetchone()
     if bc_row:
         cycle_id = int(bc_row[0])
     else:
         cur.execute(
-            "INSERT INTO dbo.BillingCycles (billing_month, due_date, status) OUTPUT INSERTED.billing_cycle_id VALUES (?, ?, N'OPEN')",
+            "INSERT INTO BillingCycles (billing_month, due_date, status) VALUES (%s, %s, 'OPEN') RETURNING billing_cycle_id",
             (b_month, start_dt.date()),
         )
         cycle_id = int(cur.fetchone()[0])
@@ -1247,13 +1261,13 @@ def user_create_subscription(
     inv_code = generate_alnum_invoice_code(conn)
     cur.execute(
         """
-        INSERT INTO dbo.Invoices (
+        INSERT INTO Invoices (
             invoice_code, room_id, registration_id, user_id, billing_cycle_id,
             invoice_type, status, total_amount, paid_amount, is_demo, due_date, payment_deadline,
             service_subscription_id, service_action, note, created_by
         )
-        OUTPUT INSERTED.invoice_id
-        VALUES (?, ?, ?, ?, ?, N'SERVICE', N'UNPAID', ?, 0, 0, ?, ?, ?, N'NEW_SUB', ?, ?)
+        VALUES (%s, %s, %s, %s, %s, 'SERVICE', 'UNPAID', %s, 0, FALSE, %s, %s, %s, 'NEW_SUB', %s, %s)
+        RETURNING invoice_id
         """,
         (
             inv_code, reg["room_id"], reg["registration_id"], uid, cycle_id,
@@ -1264,16 +1278,17 @@ def user_create_subscription(
     inv_id = int(cur.fetchone()[0])
     cur.execute(
         """
-        INSERT INTO dbo.InvoiceItems (invoice_id, subscription_id, fee_type, description, quantity, quantity_label, unit_price, unit)
-        VALUES (?, ?, N'SERVICE', ?, ?, ?, ?, ?)
+        INSERT INTO InvoiceItems (invoice_id, subscription_id, fee_type, description, quantity, quantity_label, unit_price, unit)
+        VALUES (%s, %s, 'SERVICE', %s, %s, %s, %s, %s)
         """,
         (inv_id, sub_id, f"{svc['service_name']} ({payload.duration} {b_unit})", float(payload.duration * qty), f"{payload.duration} {b_unit}", unit_price, b_unit),
     )
-    cur.execute("UPDATE dbo.ServiceSubscriptions SET pending_invoice_id = ? WHERE subscription_id = ?", (inv_id, sub_id))
+    cur.execute("UPDATE ServiceSubscriptions SET pending_invoice_id = %s WHERE subscription_id = %s", (inv_id, sub_id))
     cur.execute(
-        "INSERT INTO dbo.ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (?, N'REGISTERED', ?, N'Cư dân đăng ký dịch vụ (Chờ thanh toán)')",
+        "INSERT INTO ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (%s, 'REGISTERED', %s, 'Cư dân đăng ký dịch vụ (Chờ thanh toán)')",
         (sub_id, uid),
     )
+    cur.close()
     conn.commit()
     return {
         "subscription_id": sub_id,
@@ -1293,7 +1308,7 @@ def user_renew_subscription(
     subscription_id: int,
     payload: RenewSubscriptionRequest | None = None,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     cleanup_overdue_service_invoices(conn)
     uid = int(current_user["user_id"])
@@ -1304,10 +1319,10 @@ def user_renew_subscription(
         """
         SELECT sub.subscription_id, sub.service_id, sub.registration_id, sub.quantity, sub.end_date, sub.end_at, sub.status,
                sub.pending_invoice_id, rr.room_id, s.service_name, s.billing_unit
-        FROM dbo.ServiceSubscriptions sub
-        JOIN dbo.RoomRegistrations rr ON rr.registration_id = sub.registration_id
-        JOIN dbo.Services s ON s.service_id = sub.service_id
-        WHERE sub.subscription_id = ? AND sub.user_id = ?
+        FROM ServiceSubscriptions sub
+        JOIN RoomRegistrations rr ON rr.registration_id = sub.registration_id
+        JOIN Services s ON s.service_id = sub.service_id
+        WHERE sub.subscription_id = %s AND sub.user_id = %s
         """,
         (subscription_id, uid),
     )
@@ -1337,13 +1352,13 @@ def user_renew_subscription(
 
     b_month = renew_start.date().replace(day=1)
     cur = conn.cursor()
-    cur.execute("SELECT billing_cycle_id FROM dbo.BillingCycles WHERE billing_month = ?", (b_month,))
+    cur.execute("SELECT billing_cycle_id FROM BillingCycles WHERE billing_month = %s", (b_month,))
     bc_row = cur.fetchone()
     if bc_row:
         cycle_id = int(bc_row[0])
     else:
         cur.execute(
-            "INSERT INTO dbo.BillingCycles (billing_month, due_date, status) OUTPUT INSERTED.billing_cycle_id VALUES (?, ?, N'OPEN')",
+            "INSERT INTO BillingCycles (billing_month, due_date, status) VALUES (%s, %s, 'OPEN') RETURNING billing_cycle_id",
             (b_month, renew_start.date()),
         )
         cycle_id = int(cur.fetchone()[0])
@@ -1351,13 +1366,13 @@ def user_renew_subscription(
     inv_code = generate_alnum_invoice_code(conn)
     cur.execute(
         """
-        INSERT INTO dbo.Invoices (
+        INSERT INTO Invoices (
             invoice_code, room_id, registration_id, user_id, billing_cycle_id,
             invoice_type, status, total_amount, paid_amount, is_demo, due_date, payment_deadline,
             service_subscription_id, service_action, note, created_by
         )
-        OUTPUT INSERTED.invoice_id
-        VALUES (?, ?, ?, ?, ?, N'SERVICE', N'UNPAID', ?, 0, 0, ?, ?, ?, N'RENEW_SUB', ?, ?)
+        VALUES (%s, %s, %s, %s, %s, 'SERVICE', 'UNPAID', %s, 0, FALSE, %s, %s, %s, 'RENEW_SUB', %s, %s)
+        RETURNING invoice_id
         """,
         (
             inv_code, row["room_id"], row["registration_id"], uid, cycle_id,
@@ -1368,19 +1383,20 @@ def user_renew_subscription(
     inv_id = int(cur.fetchone()[0])
     cur.execute(
         """
-        INSERT INTO dbo.InvoiceItems (invoice_id, subscription_id, fee_type, description, quantity, quantity_label, unit_price, unit)
-        VALUES (?, ?, N'SERVICE', ?, ?, ?, ?, ?)
+        INSERT INTO InvoiceItems (invoice_id, subscription_id, fee_type, description, quantity, quantity_label, unit_price, unit)
+        VALUES (%s, %s, 'SERVICE', %s, %s, %s, %s, %s)
         """,
         (inv_id, subscription_id, f"Gia hạn {row['service_name']} ({duration} {b_unit})", float(duration * int(row["quantity"])), f"{duration} {b_unit}", unit_price, b_unit),
     )
     cur.execute(
-        "UPDATE dbo.ServiceSubscriptions SET pending_invoice_id = ?, pending_renew_end_at = ?, updated_at = SYSDATETIMEOFFSET() WHERE subscription_id = ?",
+        "UPDATE ServiceSubscriptions SET pending_invoice_id = %s, pending_renew_end_at = %s, updated_at = NOW() WHERE subscription_id = %s",
         (inv_id, new_end, subscription_id),
     )
     cur.execute(
-        "INSERT INTO dbo.ServiceSubscriptionLogs (subscription_id, action, old_end_date, new_end_date, actor_id, note) VALUES (?, N'RENEW_PENDING', ?, ?, ?, N'Tạo hóa đơn gia hạn dịch vụ (Chờ thanh toán)')",
+        "INSERT INTO ServiceSubscriptionLogs (subscription_id, action, old_end_date, new_end_date, actor_id, note) VALUES (%s, 'RENEW_PENDING', %s, %s, %s, 'Tạo hóa đơn gia hạn dịch vụ (Chờ thanh toán)')",
         (subscription_id, cur_end.date(), new_end.date(), uid),
     )
+    cur.close()
     conn.commit()
     return {
         "subscription_id": subscription_id,
@@ -1397,7 +1413,7 @@ def user_renew_subscription(
 def user_cancel_subscription(
     subscription_id: int,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     if subscription_id <= 0:
         raise HTTPException(status_code=400, detail="Không thể hủy dịch vụ cố định bắt buộc của tòa nhà.")
@@ -1407,9 +1423,9 @@ def user_cancel_subscription(
         conn,
         """
         SELECT sub.subscription_id, s.requires_subscription
-        FROM dbo.ServiceSubscriptions sub
-        JOIN dbo.Services s ON s.service_id = sub.service_id
-        WHERE sub.subscription_id = ? AND sub.user_id = ? AND sub.status IN (N'PENDING', N'ACTIVE')
+        FROM ServiceSubscriptions sub
+        JOIN Services s ON s.service_id = sub.service_id
+        WHERE sub.subscription_id = %s AND sub.user_id = %s AND sub.status IN ('PENDING', 'ACTIVE')
         """,
         (subscription_id, uid),
     )
@@ -1421,16 +1437,16 @@ def user_cancel_subscription(
     execute(
         conn,
         """
-        UPDATE dbo.ServiceSubscriptions
-        SET status = N'CANCELLED', cancelled_at = SYSDATETIMEOFFSET(), updated_at = SYSDATETIMEOFFSET()
-        WHERE subscription_id = ?
+        UPDATE ServiceSubscriptions
+        SET status = 'CANCELLED', cancelled_at = NOW(), updated_at = NOW()
+        WHERE subscription_id = %s
         """,
         (subscription_id,),
         commit=True,
     )
     execute(
         conn,
-        "INSERT INTO dbo.ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (?, N'CANCELLED', ?, N'Cư dân hủy dịch vụ')",
+        "INSERT INTO ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (%s, 'CANCELLED', %s, 'Cư dân hủy dịch vụ')",
         (subscription_id, uid),
         commit=True,
     )
@@ -1438,11 +1454,11 @@ def user_cancel_subscription(
 
 
 @router.get("/user/services/meter-readings")
-def user_meter_readings(current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def user_meter_readings(current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     uid = int(current_user["user_id"])
     reg = query_one(
         conn,
-        "SELECT TOP (1) room_id FROM dbo.RoomRegistrations WHERE user_id = ? AND status = N'ACTIVE' ORDER BY registration_id DESC",
+        "SELECT room_id FROM RoomRegistrations WHERE user_id = %s AND status = 'ACTIVE' ORDER BY registration_id DESC LIMIT 1",
         (uid,),
     )
     if not reg:
@@ -1451,20 +1467,20 @@ def user_meter_readings(current_user: dict = Depends(get_current_user), conn: py
         conn,
         """
         SELECT mr.reading_id, r.room_code, s.service_code, s.service_name, s.unit,
-               FORMAT(bc.billing_month, 'MM/yyyy') AS period_label,
+               TO_CHAR(bc.billing_month, 'MM/YYYY') AS period_label,
                mr.previous_index, mr.current_index, mr.usage_amount,
-               ISNULL(p.unit_price, 0) AS unit_price,
-               ISNULL(mr.total_amount, mr.usage_amount * ISNULL(p.unit_price, 0)) AS total_amount,
+               COALESCE(p.unit_price, 0) AS unit_price,
+               COALESCE(mr.total_amount, mr.usage_amount * COALESCE(p.unit_price, 0)) AS total_amount,
                mr.note, mr.created_at
-        FROM dbo.MeterReadings mr
-        JOIN dbo.Rooms r ON r.room_id = mr.room_id
-        JOIN dbo.Services s ON s.service_id = mr.service_id
-        JOIN dbo.BillingCycles bc ON bc.billing_cycle_id = mr.billing_cycle_id
-        OUTER APPLY (
-            SELECT TOP (1) unit_price FROM dbo.ServicePrices sp
-            WHERE sp.service_id = s.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC
-        ) p
-        WHERE mr.room_id = ?
+        FROM MeterReadings mr
+        JOIN Rooms r ON r.room_id = mr.room_id
+        JOIN Services s ON s.service_id = mr.service_id
+        JOIN BillingCycles bc ON bc.billing_cycle_id = mr.billing_cycle_id
+        LEFT JOIN LATERAL (
+            SELECT unit_price FROM ServicePrices sp
+            WHERE sp.service_id = s.service_id ORDER BY sp.effective_from DESC, sp.price_id DESC LIMIT 1
+        ) p ON TRUE
+        WHERE mr.room_id = %s
         ORDER BY bc.billing_month DESC, s.service_id ASC
         """,
         (reg["room_id"],),

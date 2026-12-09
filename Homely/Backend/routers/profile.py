@@ -21,7 +21,8 @@ import uuid
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-import pyodbc
+import psycopg2
+from psycopg2.extensions import connection as PgConnection
 
 from core.config import settings
 from core.database import execute, get_db, query_all, query_one
@@ -134,19 +135,20 @@ class CccdUploadRequest(BaseModel):
 # ============================================================================
 # Helpers
 # ============================================================================
-def _ensure_profile_row(conn: pyodbc.Connection, user_id: int) -> None:
+def _ensure_profile_row(conn: PgConnection, user_id: int) -> None:
     """Tạo bản ghi UserProfiles (1-1) từ dữ liệu Users nếu chưa có."""
     execute(
         conn,
         """
-        IF NOT EXISTS (SELECT 1 FROM dbo.UserProfiles WHERE user_id = ?)
-            INSERT INTO dbo.UserProfiles (user_id, full_name, date_of_birth, gender, email, phone, cccd, temp_address, nationality, perm_country)
-            SELECT u.user_id, u.full_name, u.date_of_birth,
-                   CASE u.gender WHEN N'MALE' THEN N'Nam' WHEN N'FEMALE' THEN N'Nữ' WHEN N'OTHER' THEN N'Khác' ELSE NULL END,
-                   u.email, LEFT(u.phone, 20), u.cccd, u.address, N'Việt Nam', N'Việt Nam'
-            FROM dbo.Users u WHERE u.user_id = ?
+        INSERT INTO UserProfiles (user_id, full_name, date_of_birth, gender, email, phone, cccd, temp_address, nationality, perm_country)
+        SELECT u.user_id, u.full_name, u.date_of_birth,
+               CASE u.gender WHEN 'MALE' THEN 'Nam' WHEN 'FEMALE' THEN 'Nữ' WHEN 'OTHER' THEN 'Khác' ELSE NULL END,
+               u.email, LEFT(u.phone, 20), u.cccd, u.address, 'Việt Nam', 'Việt Nam'
+        FROM Users u
+        WHERE u.user_id = %s
+        ON CONFLICT (user_id) DO NOTHING
         """,
-        (user_id, user_id),
+        (user_id,),
         commit=True,
     )
 
@@ -231,7 +233,7 @@ def _send_otp_email(to_email: str, full_name: str, otp: str) -> None:
         smtp.send_message(msg)
 
 
-def _load_profile(conn: pyodbc.Connection, user_id: int) -> dict:
+def _load_profile(conn: PgConnection, user_id: int) -> dict:
     _ensure_profile_row(conn, user_id)
     profile = query_one(
         conn,
@@ -252,9 +254,9 @@ def _load_profile(conn: pyodbc.Connection, user_id: int) -> dict:
                p.license_plate, p.vehicle_plate_image,
                p.bank_account_no, p.bank_name, p.bank_branch,
                p.updated_at
-        FROM dbo.Users u
-        LEFT JOIN dbo.UserProfiles p ON p.user_id = u.user_id
-        WHERE u.user_id = ? AND u.deleted_at IS NULL
+        FROM Users u
+        LEFT JOIN UserProfiles p ON p.user_id = u.user_id
+        WHERE u.user_id = %s AND u.deleted_at IS NULL
         """,
         (user_id,),
     )
@@ -264,11 +266,12 @@ def _load_profile(conn: pyodbc.Connection, user_id: int) -> dict:
     active_room = query_one(
         conn,
         """
-        SELECT TOP (1) r.room_id, r.room_code, r.building_block, r.floor_no, rr.move_in_date
-        FROM dbo.RoomRegistrations rr
-        JOIN dbo.Rooms r ON r.room_id = rr.room_id
-        WHERE rr.user_id = ? AND rr.status = N'ACTIVE'
+        SELECT r.room_id, r.room_code, r.building_block, r.floor_no, rr.move_in_date
+        FROM RoomRegistrations rr
+        JOIN Rooms r ON r.room_id = rr.room_id
+        WHERE rr.user_id = %s AND rr.status = 'ACTIVE'
         ORDER BY rr.registration_id DESC
+        LIMIT 1
         """,
         (user_id,),
     )
@@ -281,7 +284,7 @@ def _load_profile(conn: pyodbc.Connection, user_id: int) -> dict:
 # ============================================================================
 @router.get("")
 @router.get("/me")
-def get_my_profile(current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def get_my_profile(current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     return _load_profile(conn, int(current_user["user_id"]))
 
 
@@ -290,7 +293,7 @@ def get_my_profile(current_user: dict = Depends(get_current_user), conn: pyodbc.
 def update_my_profile(
     payload: ProfileUpdateRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     user_id = int(current_user["user_id"])
     _ensure_profile_row(conn, user_id)
@@ -322,56 +325,56 @@ def update_my_profile(
         value = _normalize_gender(data[field]) if field == "gender" else _clean(data[field])
         if value is not None and len(value) > max_len:
             raise HTTPException(status_code=400, detail=f"Trường {field} vượt quá {max_len} ký tự.")
-        sets.append(f"{field} = ?")
+        sets.append(f"{field} = %s")
         params.append(value)
     dob = None
     if "date_of_birth" in data:
         dob = _parse_date(data["date_of_birth"])
         if dob and dob > date.today():
             raise HTTPException(status_code=400, detail="Ngày sinh không được lớn hơn ngày hiện tại.")
-        sets.append("date_of_birth = ?")
+        sets.append("date_of_birth = %s")
         params.append(dob)
 
     try:
         if sets:
-            sets.append("updated_at = SYSDATETIMEOFFSET()")
-            execute(conn, f"UPDATE dbo.UserProfiles SET {', '.join(sets)} WHERE user_id = ?", tuple(params + [user_id]))
+            sets.append("updated_at = NOW()")
+            execute(conn, f"UPDATE UserProfiles SET {', '.join(sets)} WHERE user_id = %s", tuple(params + [user_id]))
 
-        # Đồng bộ các trường cốt lõi sang dbo.Users (để các module khác hiển thị thống nhất)
+        # Đồng bộ các trường cốt lõi sang Users (để các module khác hiển thị thống nhất)
         u_sets: list[str] = []
         u_params: list = []
         if "full_name" in data:
-            u_sets.append("full_name = ?")
+            u_sets.append("full_name = %s")
             u_params.append(_clean(data["full_name"]))
         if "date_of_birth" in data:
-            u_sets.append("date_of_birth = ?")
+            u_sets.append("date_of_birth = %s")
             u_params.append(dob)
         if "gender" in data:
             g = _normalize_gender(data["gender"])
-            u_sets.append("gender = ?")
+            u_sets.append("gender = %s")
             u_params.append(GENDER_TO_CODE.get(g.lower()) if g else None)
         if "phone" in data:
-            u_sets.append("phone = ?")
+            u_sets.append("phone = %s")
             u_params.append(_clean(data["phone"]))
         if "cccd" in data:
             c = _clean(data["cccd"])
-            u_sets.append("cccd = ?")
+            u_sets.append("cccd = %s")
             u_params.append(c)
-            u_sets.append("cccd_masked = ?")
+            u_sets.append("cccd_masked = %s")
             u_params.append(mask_cccd(c))
         if "temp_address" in data:
-            u_sets.append("address = ?")
+            u_sets.append("address = %s")
             u_params.append(_clean(data["temp_address"]))
         if "avatar_url" in data:
-            u_sets.append("avatar_url = ?")
+            u_sets.append("avatar_url = %s")
             u_params.append(_clean(data["avatar_url"]))
         if u_sets:
-            u_sets.append("updated_at = SYSDATETIMEOFFSET()")
-            execute(conn, f"UPDATE dbo.Users SET {', '.join(u_sets)} WHERE user_id = ?", tuple(u_params + [user_id]))
+            u_sets.append("updated_at = NOW()")
+            execute(conn, f"UPDATE Users SET {', '.join(u_sets)} WHERE user_id = %s", tuple(u_params + [user_id]))
         conn.commit()
-    except pyodbc.IntegrityError as exc:
+    except psycopg2.IntegrityError as exc:
         conn.rollback()
-        if "UX_Users_phone" in str(exc):
+        if "ux_users_phone" in str(exc).lower():
             raise HTTPException(status_code=409, detail="Số điện thoại đã được sử dụng bởi tài khoản khác.")
         raise HTTPException(status_code=400, detail=f"Dữ liệu không hợp lệ: {exc}")
 
@@ -383,7 +386,7 @@ async def upload_profile_image(
     doc_type: str = Form(...),
     file: UploadFile = File(...),
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     user_id = int(current_user["user_id"])
     doc_type = (doc_type or "").strip().lower()
@@ -405,7 +408,7 @@ async def upload_profile_image(
         raise HTTPException(status_code=400, detail="Nội dung file không phải ảnh JPG/PNG hợp lệ.")
 
     _ensure_profile_row(conn, user_id)
-    old = query_one(conn, f"SELECT {column} AS path FROM dbo.UserProfiles WHERE user_id = ?", (user_id,))
+    old = query_one(conn, f"SELECT {column} AS path FROM UserProfiles WHERE user_id = %s", (user_id,))
 
     user_dir = PROFILE_UPLOAD_DIR / str(user_id)
     user_dir.mkdir(parents=True, exist_ok=True)
@@ -415,13 +418,13 @@ async def upload_profile_image(
 
     execute(
         conn,
-        f"UPDATE dbo.UserProfiles SET {column} = ?, updated_at = SYSDATETIMEOFFSET() WHERE user_id = ?",
+        f"UPDATE UserProfiles SET {column} = %s, updated_at = NOW() WHERE user_id = %s",
         (url, user_id),
         commit=True,
     )
     if doc_type in ("cccd_front", "cccd_back"):
         legacy_col = "cccd_front_url" if doc_type == "cccd_front" else "cccd_back_url"
-        execute(conn, f"UPDATE dbo.Users SET {legacy_col} = ? WHERE user_id = ?", (url, user_id), commit=True)
+        execute(conn, f"UPDATE Users SET {legacy_col} = %s WHERE user_id = %s", (url, user_id), commit=True)
 
     # Xóa ảnh cũ (không xóa ảnh mẫu *_sample.*)
     old_path = (old or {}).get("path") or ""
@@ -457,10 +460,10 @@ def get_profile_image(user_id: int, filename: str):
 def request_change_password_otp(
     payload: RequestOtpRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     user_id = int(current_user["user_id"])
-    row = query_one(conn, "SELECT password_hash, email, full_name FROM dbo.Users WHERE user_id = ?", (user_id,))
+    row = query_one(conn, "SELECT password_hash, email, full_name FROM Users WHERE user_id = %s", (user_id,))
     if not row or not verify_password(payload.old_password, row["password_hash"]):
         raise HTTPException(status_code=400, detail="Mật khẩu hiện tại không chính xác.")
     to_email = (row.get("email") or "").strip()
@@ -471,10 +474,11 @@ def request_change_password_otp(
     last = query_one(
         conn,
         """
-        SELECT TOP (1) DATEDIFF(SECOND, created_at, SYSDATETIMEOFFSET()) AS age_sec
-        FROM dbo.OtpVerifications
-        WHERE user_id = ? AND purpose = N'CHANGE_PASSWORD'
+        SELECT EXTRACT(EPOCH FROM (NOW() - created_at))::INT AS age_sec
+        FROM OtpVerifications
+        WHERE user_id = %s AND purpose = 'CHANGE_PASSWORD'
         ORDER BY otp_id DESC
+        LIMIT 1
         """,
         (user_id,),
     )
@@ -488,14 +492,14 @@ def request_change_password_otp(
     # Vô hiệu các OTP cũ chưa dùng
     execute(
         conn,
-        "UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE user_id = ? AND purpose = N'CHANGE_PASSWORD' AND consumed_at IS NULL",
+        "UPDATE OtpVerifications SET consumed_at = NOW() WHERE user_id = %s AND purpose = 'CHANGE_PASSWORD' AND consumed_at IS NULL",
         (user_id,),
     )
     execute(
         conn,
         """
-        INSERT INTO dbo.OtpVerifications (user_id, purpose, channel, destination, code_hash, expires_at)
-        VALUES (?, N'CHANGE_PASSWORD', N'EMAIL', ?, ?, ?)
+        INSERT INTO OtpVerifications (user_id, purpose, channel, destination, code_hash, expires_at)
+        VALUES (%s, 'CHANGE_PASSWORD', 'EMAIL', %s, %s, %s)
         """,
         (user_id, to_email, hash_token(otp), expires_at),
         commit=True,
@@ -536,7 +540,7 @@ def request_change_password_otp(
 
     execute(
         conn,
-        "UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE user_id = ? AND purpose = N'CHANGE_PASSWORD' AND consumed_at IS NULL",
+        "UPDATE OtpVerifications SET consumed_at = NOW() WHERE user_id = %s AND purpose = 'CHANGE_PASSWORD' AND consumed_at IS NULL",
         (user_id,),
         commit=True,
     )
@@ -550,10 +554,10 @@ def confirm_change_password(
     payload: ConfirmChangePasswordRequest,
     request: Request,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     user_id = int(current_user["user_id"])
-    row = query_one(conn, "SELECT password_hash, role, full_name FROM dbo.Users WHERE user_id = ?", (user_id,))
+    row = query_one(conn, "SELECT password_hash, role, full_name FROM Users WHERE user_id = %s", (user_id,))
     if not row or not verify_password(payload.old_password, row["password_hash"]):
         raise HTTPException(status_code=400, detail="Mật khẩu hiện tại không chính xác.")
 
@@ -564,24 +568,25 @@ def confirm_change_password(
     otp_row = query_one(
         conn,
         """
-        SELECT TOP (1) otp_id, code_hash, attempt_count,
-               CASE WHEN expires_at > SYSDATETIMEOFFSET() THEN 1 ELSE 0 END AS is_valid
-        FROM dbo.OtpVerifications
-        WHERE user_id = ? AND purpose = N'CHANGE_PASSWORD' AND consumed_at IS NULL
+        SELECT otp_id, code_hash, attempt_count,
+               CASE WHEN expires_at > NOW() THEN 1 ELSE 0 END AS is_valid
+        FROM OtpVerifications
+        WHERE user_id = %s AND purpose = 'CHANGE_PASSWORD' AND consumed_at IS NULL
         ORDER BY otp_id DESC
+        LIMIT 1
         """,
         (user_id,),
     )
     if not otp_row:
         raise HTTPException(status_code=400, detail="Chưa có mã OTP hợp lệ. Vui lòng bấm 'Gửi mã OTP'.")
     if not otp_row["is_valid"]:
-        execute(conn, "UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE otp_id = ?", (otp_row["otp_id"],), commit=True)
+        execute(conn, "UPDATE OtpVerifications SET consumed_at = NOW() WHERE otp_id = %s", (otp_row["otp_id"],), commit=True)
         raise HTTPException(status_code=400, detail="Mã OTP đã hết hạn. Vui lòng gửi lại mã mới.")
     if int(otp_row["attempt_count"] or 0) >= OTP_MAX_ATTEMPTS:
-        execute(conn, "UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE otp_id = ?", (otp_row["otp_id"],), commit=True)
+        execute(conn, "UPDATE OtpVerifications SET consumed_at = NOW() WHERE otp_id = %s", (otp_row["otp_id"],), commit=True)
         raise HTTPException(status_code=400, detail="Nhập sai OTP quá số lần cho phép. Vui lòng gửi lại mã mới.")
     if otp_row["code_hash"] != hash_token(code):
-        execute(conn, "UPDATE dbo.OtpVerifications SET attempt_count = attempt_count + 1 WHERE otp_id = ?", (otp_row["otp_id"],), commit=True)
+        execute(conn, "UPDATE OtpVerifications SET attempt_count = attempt_count + 1 WHERE otp_id = %s", (otp_row["otp_id"],), commit=True)
         remain = OTP_MAX_ATTEMPTS - int(otp_row["attempt_count"] or 0) - 1
         raise HTTPException(status_code=400, detail=f"Mã OTP không chính xác. Còn {max(remain, 0)} lần thử.")
 
@@ -589,10 +594,10 @@ def confirm_change_password(
         raise HTTPException(status_code=400, detail="Mật khẩu mới phải khác mật khẩu hiện tại.")
     _validate_password_strength(payload.new_password)
 
-    execute(conn, "UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE otp_id = ?", (otp_row["otp_id"],))
+    execute(conn, "UPDATE OtpVerifications SET consumed_at = NOW() WHERE otp_id = %s", (otp_row["otp_id"],))
     execute(
         conn,
-        "UPDATE dbo.Users SET password_hash = ?, updated_at = SYSDATETIMEOFFSET() WHERE user_id = ?",
+        "UPDATE Users SET password_hash = %s, updated_at = NOW() WHERE user_id = %s",
         (hash_password(payload.new_password), user_id),
         commit=True,
     )
@@ -604,7 +609,7 @@ def confirm_change_password(
     ua = request.headers.get("User-Agent", "")[:500]
     execute(
         conn,
-        "INSERT INTO dbo.SecurityLogs (user_id, event_type, ip_address, user_agent) VALUES (?, N'PASSWORD_CHANGED_OTP', ?, ?)",
+        "INSERT INTO SecurityLogs (user_id, event_type, ip_address, user_agent) VALUES (%s, 'PASSWORD_CHANGED_OTP', %s, %s)",
         (user_id, ip_addr, ua),
         commit=True,
     )
@@ -629,16 +634,16 @@ def change_password(
     payload: ChangePasswordRequest,
     request: Request,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     user_id = int(current_user["user_id"])
-    row = query_one(conn, "SELECT password_hash, role, full_name FROM dbo.Users WHERE user_id = ?", (user_id,))
+    row = query_one(conn, "SELECT password_hash, role, full_name FROM Users WHERE user_id = %s", (user_id,))
     if not row or not verify_password(payload.current_password, row["password_hash"]):
         raise HTTPException(status_code=400, detail="Mật khẩu hiện tại không chính xác.")
 
     execute(
         conn,
-        "UPDATE dbo.Users SET password_hash = ?, updated_at = SYSDATETIMEOFFSET() WHERE user_id = ?",
+        "UPDATE Users SET password_hash = %s, updated_at = NOW() WHERE user_id = %s",
         (hash_password(payload.new_password), user_id),
         commit=True,
     )
@@ -649,7 +654,7 @@ def change_password(
     ua = request.headers.get("User-Agent", "")[:500]
     execute(
         conn,
-        "INSERT INTO dbo.SecurityLogs (user_id, event_type, ip_address, user_agent) VALUES (?, N'PASSWORD_CHANGED', ?, ?)",
+        "INSERT INTO SecurityLogs (user_id, event_type, ip_address, user_agent) VALUES (%s, 'PASSWORD_CHANGED', %s, %s)",
         (user_id, ip_addr, ua),
         commit=True,
     )
@@ -667,13 +672,13 @@ def change_password(
 
 
 @router.get("/sessions")
-def list_sessions(current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def list_sessions(current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     items = query_all(
         conn,
         """
         SELECT token_id, jti, device_info, ip_address, expires_at, revoked_at, created_at
-        FROM dbo.UserRefreshTokens
-        WHERE user_id = ?
+        FROM UserRefreshTokens
+        WHERE user_id = %s
         ORDER BY created_at DESC
         """,
         (int(current_user["user_id"]),),
@@ -685,14 +690,14 @@ def list_sessions(current_user: dict = Depends(get_current_user), conn: pyodbc.C
 def revoke_session(
     token_id: int,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     affected = execute(
         conn,
         """
-        UPDATE dbo.UserRefreshTokens
-        SET revoked_at = SYSDATETIMEOFFSET()
-        WHERE token_id = ? AND user_id = ? AND revoked_at IS NULL
+        UPDATE UserRefreshTokens
+        SET revoked_at = NOW()
+        WHERE token_id = %s AND user_id = %s AND revoked_at IS NULL
         """,
         (token_id, int(current_user["user_id"])),
         commit=True,
@@ -706,7 +711,7 @@ def revoke_session(
 def upload_cccd(
     payload: CccdUploadRequest,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     """Upload CCCD bằng base64 (tương thích cũ) - lưu chung thư mục uploads/profiles/{user_id}/."""
     user_id = int(current_user["user_id"])
@@ -727,7 +732,7 @@ def upload_cccd(
     url = f"/api/profile/images/{user_id}/{filename}"
 
     _ensure_profile_row(conn, user_id)
-    execute(conn, f"UPDATE dbo.UserProfiles SET {DOC_TYPE_COLUMNS[doc_type]} = ?, updated_at = SYSDATETIMEOFFSET() WHERE user_id = ?", (url, user_id))
+    execute(conn, f"UPDATE UserProfiles SET {DOC_TYPE_COLUMNS[doc_type]} = %s, updated_at = NOW() WHERE user_id = %s", (url, user_id))
     legacy_col = "cccd_front_url" if doc_type == "cccd_front" else "cccd_back_url"
-    execute(conn, f"UPDATE dbo.Users SET {legacy_col} = ?, updated_at = SYSDATETIMEOFFSET() WHERE user_id = ?", (url, user_id), commit=True)
+    execute(conn, f"UPDATE Users SET {legacy_col} = %s, updated_at = NOW() WHERE user_id = %s", (url, user_id), commit=True)
     return {"side": payload.side, "url": url, "message": "Đã tải ảnh CCCD thành công."}

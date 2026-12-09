@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
-import pyodbc
+from psycopg2.extensions import connection as PgConnection, cursor as PgCursor
 import qrcode
 
 from core.config import settings
@@ -76,10 +76,10 @@ class StartPaymentIn(BaseModel):
     amount: Decimal | None = Field(default=None, gt=0)
 
 
-def _on_invoice_paid(cur: pyodbc.Cursor, invoice_id: int) -> None:
+def _on_invoice_paid(cur: PgCursor, invoice_id: int) -> None:
     """Kích hoạt hoặc gia hạn dịch vụ Option ngay khi hóa đơn dịch vụ thanh toán đủ."""
     cur.execute(
-        "SELECT service_subscription_id, service_action, user_id FROM dbo.Invoices WHERE invoice_id = ?",
+        "SELECT service_subscription_id, service_action, user_id FROM Invoices WHERE invoice_id = %s",
         (invoice_id,),
     )
     row = cur.fetchone()
@@ -89,46 +89,46 @@ def _on_invoice_paid(cur: pyodbc.Cursor, invoice_id: int) -> None:
     if action == "RENEW_SUB":
         cur.execute(
             """
-            UPDATE dbo.ServiceSubscriptions
+            UPDATE ServiceSubscriptions
             SET end_at = COALESCE(pending_renew_end_at, end_at),
                 end_date = CAST(COALESCE(pending_renew_end_at, end_date) AS DATE),
                 renew_count = renew_count + 1,
                 pending_invoice_id = NULL,
                 pending_renew_end_at = NULL,
-                updated_at = SYSDATETIMEOFFSET()
-            WHERE subscription_id = ?
+                updated_at = NOW()
+            WHERE subscription_id = %s
             """,
             (sub_id,),
         )
         cur.execute(
-            "INSERT INTO dbo.ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (?, N'RENEWED', ?, N'Gia hạn dịch vụ sau khi thanh toán hóa đơn')",
+            "INSERT INTO ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (%s, 'RENEWED', %s, 'Gia hạn dịch vụ sau khi thanh toán hóa đơn')",
             (sub_id, uid),
         )
     else:
         cur.execute(
             """
-            UPDATE dbo.ServiceSubscriptions
-            SET status = N'ACTIVE',
+            UPDATE ServiceSubscriptions
+            SET status = 'ACTIVE',
                 pending_invoice_id = NULL,
-                approved_at = SYSDATETIMEOFFSET(),
-                updated_at = SYSDATETIMEOFFSET()
-            WHERE subscription_id = ? AND status IN (N'PENDING_PAYMENT', N'PENDING')
+                approved_at = NOW(),
+                updated_at = NOW()
+            WHERE subscription_id = %s AND status IN ('PENDING_PAYMENT', 'PENDING')
             """,
             (sub_id,),
         )
         cur.execute(
-            "INSERT INTO dbo.ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (?, N'ACTIVATED', ?, N'Kích hoạt dịch vụ sau khi thanh toán hóa đơn')",
+            "INSERT INTO ServiceSubscriptionLogs (subscription_id, action, actor_id, note) VALUES (%s, 'ACTIVATED', %s, 'Kích hoạt dịch vụ sau khi thanh toán hóa đơn')",
             (sub_id, uid),
         )
 
 
-def _ensure_cycle(conn: pyodbc.Connection, billing_month: str, due_date: str) -> int:
-    cycle = query_one(conn, "SELECT billing_cycle_id FROM dbo.BillingCycles WHERE billing_month = ?", (billing_month,))
+def _ensure_cycle(conn: PgConnection, billing_month: str, due_date: str) -> int:
+    cycle = query_one(conn, "SELECT billing_cycle_id FROM BillingCycles WHERE billing_month = %s", (billing_month,))
     if cycle:
         return int(cycle["billing_cycle_id"])
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO dbo.BillingCycles (billing_month, due_date, status) OUTPUT INSERTED.billing_cycle_id VALUES (?, ?, N'OPEN')",
+        "INSERT INTO BillingCycles (billing_month, due_date, status) VALUES (%s, %s, 'OPEN') RETURNING billing_cycle_id",
         (billing_month, due_date),
     )
     return int(cur.fetchone()[0])
@@ -136,50 +136,53 @@ def _ensure_cycle(conn: pyodbc.Connection, billing_month: str, due_date: str) ->
 
 # --- ADMIN OPTIONS & PRICING ---
 @router.get("/admin/invoices/options")
-def admin_invoice_options(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_invoice_options(_: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     rooms = query_all(
         conn,
         """
         SELECT r.room_id, r.room_code, r.rent_price, u.user_id, u.full_name
-        FROM dbo.RoomRegistrations rr
-        JOIN dbo.Rooms r ON r.room_id = rr.room_id
-        JOIN dbo.Users u ON u.user_id = rr.user_id
-        WHERE rr.status = N'ACTIVE' AND r.deleted_at IS NULL
+        FROM RoomRegistrations rr
+        JOIN Rooms r ON r.room_id = rr.room_id
+        JOIN Users u ON u.user_id = rr.user_id
+        WHERE rr.status = 'ACTIVE' AND r.deleted_at IS NULL
         ORDER BY r.room_code ASC
         """,
     )
-    pricing = query_all(conn, "SELECT pricing_id, fee_code, fee_name, unit, unit_price, effective_from FROM dbo.PricingConfigs ORDER BY pricing_id ASC")
-    periods = query_all(conn, "SELECT DISTINCT CONVERT(VARCHAR(7), billing_month, 120) AS period FROM dbo.BillingCycles ORDER BY period DESC")
+    pricing = query_all(conn, "SELECT pricing_id, fee_code, fee_name, unit, unit_price, effective_from FROM PricingConfigs ORDER BY pricing_id ASC")
+    periods = query_all(conn, "SELECT DISTINCT TO_CHAR(billing_month, 'YYYY-MM') AS period FROM BillingCycles ORDER BY period DESC")
     return {"rooms": rooms, "pricing": pricing, "periods": [p["period"] for p in periods]}
 
 
 @router.get("/admin/pricing")
-def admin_list_pricing(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
-    return query_all(conn, "SELECT pricing_id, fee_code, fee_name, unit, unit_price, effective_from, updated_at FROM dbo.PricingConfigs ORDER BY pricing_id ASC")
+def admin_list_pricing(_: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
+    return query_all(conn, "SELECT pricing_id, fee_code, fee_name, unit, unit_price, effective_from, updated_at FROM PricingConfigs ORDER BY pricing_id ASC")
 
 
 @router.post("/admin/pricing", status_code=201)
-def admin_create_pricing(payload: PricingUpsertRequest, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_create_pricing(payload: PricingUpsertRequest, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     code = payload.fee_code.strip().upper()
     execute(
         conn,
         """
-        MERGE dbo.PricingConfigs AS target
-        USING (SELECT ? AS fee_code) AS src ON target.fee_code = src.fee_code
-        WHEN MATCHED THEN UPDATE SET fee_name = ?, unit = ?, unit_price = ?, updated_at = SYSDATETIMEOFFSET()
-        WHEN NOT MATCHED THEN INSERT (fee_code, fee_name, unit, unit_price) VALUES (?, ?, ?, ?);
+        INSERT INTO PricingConfigs (fee_code, fee_name, unit, unit_price)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (fee_code) DO UPDATE SET
+            fee_name = EXCLUDED.fee_name,
+            unit = EXCLUDED.unit,
+            unit_price = EXCLUDED.unit_price,
+            updated_at = NOW()
         """,
-        (code, payload.fee_name.strip(), payload.unit.strip(), payload.unit_price, code, payload.fee_name.strip(), payload.unit.strip(), payload.unit_price),
+        (code, payload.fee_name.strip(), payload.unit.strip(), payload.unit_price),
         commit=True,
     )
     return {"message": "Đã lưu đơn giá."}
 
 
 @router.put("/admin/pricing/{pricing_id}")
-def admin_update_pricing(pricing_id: int, payload: PricingUpsertRequest, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_update_pricing(pricing_id: int, payload: PricingUpsertRequest, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     affected = execute(
         conn,
-        "UPDATE dbo.PricingConfigs SET fee_name = ?, unit = ?, unit_price = ?, updated_at = SYSDATETIMEOFFSET() WHERE pricing_id = ?",
+        "UPDATE PricingConfigs SET fee_name = %s, unit = %s, unit_price = %s, updated_at = NOW() WHERE pricing_id = %s",
         (payload.fee_name.strip(), payload.unit.strip(), payload.unit_price, pricing_id),
         commit=True,
     )
@@ -198,7 +201,7 @@ def admin_list_invoices(
     page: int = Query(1, ge=1),
     page_size: int = Query(15, ge=1, le=1000),
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     cleanup_overdue_service_invoices(conn)
     ensure_fixed_services_and_monthly_invoices(conn)
@@ -206,37 +209,37 @@ def admin_list_invoices(
     params: list = []
     if q and q.strip():
         like = f"%{q.strip()}%"
-        where.append("(i.invoice_code LIKE ? OR r.room_code LIKE ? OR u.full_name LIKE ?)")
+        where.append("(i.invoice_code ILIKE %s OR r.room_code ILIKE %s OR u.full_name ILIKE %s)")
         params.extend([like, like, like])
     if status:
-        where.append("i.status = ?")
+        where.append("i.status = %s")
         params.append(status.upper())
     if mode.upper() == "REAL":
-        where.append("i.is_demo = 0")
+        where.append("i.is_demo = FALSE")
     elif mode.upper() == "DEMO":
-        where.append("i.is_demo = 1")
+        where.append("i.is_demo = TRUE")
     if month and month.strip():
-        where.append("CONVERT(VARCHAR(7), bc.billing_month, 120) = ?")
+        where.append("TO_CHAR(bc.billing_month, 'YYYY-MM') = %s")
         params.append(month.strip()[:7])
 
     where_sql = " WHERE " + " AND ".join(where)
     base_from = """
-        FROM dbo.Invoices i
-        JOIN dbo.Rooms r ON r.room_id = i.room_id
-        JOIN dbo.Users u ON u.user_id = i.user_id
-        JOIN dbo.BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
+        FROM Invoices i
+        JOIN Rooms r ON r.room_id = i.room_id
+        JOIN Users u ON u.user_id = i.user_id
+        JOIN BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
     """
 
     summary = query_one(
         conn,
         f"""
-        SELECT COUNT_BIG(*) AS total,
-               COALESCE(SUM(CASE WHEN i.status IN (N'UNPAID', N'PARTIAL', N'OVERDUE') THEN 1 ELSE 0 END), 0) AS unpaid,
-               COALESCE(SUM(CASE WHEN i.status = N'PAID' THEN 1 ELSE 0 END), 0) AS paid,
-               COALESCE(SUM(CASE WHEN i.status = N'OVERDUE' THEN 1 ELSE 0 END), 0) AS overdue,
-               COALESCE(SUM(CASE WHEN i.status <> N'CANCELLED' THEN i.total_amount ELSE 0 END), 0) AS total_amount,
-               COALESCE(SUM(CASE WHEN i.is_demo = 0 AND i.status <> N'CANCELLED' THEN i.paid_amount ELSE 0 END), 0) AS paid_amount,
-               COALESCE(SUM(CASE WHEN i.is_demo = 1 AND i.status <> N'CANCELLED' THEN i.paid_amount ELSE 0 END), 0) AS demo_received,
+        SELECT COUNT(*) AS total,
+               COALESCE(SUM(CASE WHEN i.status IN ('UNPAID', 'PARTIAL', 'OVERDUE') THEN 1 ELSE 0 END), 0) AS unpaid,
+               COALESCE(SUM(CASE WHEN i.status = 'PAID' THEN 1 ELSE 0 END), 0) AS paid,
+               COALESCE(SUM(CASE WHEN i.status = 'OVERDUE' THEN 1 ELSE 0 END), 0) AS overdue,
+               COALESCE(SUM(CASE WHEN i.status <> 'CANCELLED' THEN i.total_amount ELSE 0 END), 0) AS total_amount,
+               COALESCE(SUM(CASE WHEN i.is_demo = FALSE AND i.status <> 'CANCELLED' THEN i.paid_amount ELSE 0 END), 0) AS paid_amount,
+               COALESCE(SUM(CASE WHEN i.is_demo = TRUE AND i.status <> 'CANCELLED' THEN i.paid_amount ELSE 0 END), 0) AS demo_received,
                COALESCE(SUM(i.remaining_amount), 0) AS outstanding
         {base_from}
         {where_sql}
@@ -261,12 +264,12 @@ def admin_list_invoices(
         SELECT i.invoice_id, i.invoice_code, i.invoice_type, i.status,
                i.total_amount, i.paid_amount, i.remaining_amount, i.is_demo,
                i.due_date, i.created_at, i.paid_at, i.note, i.room_id, r.room_code,
-               bc.billing_month, CONVERT(VARCHAR(7), bc.billing_month, 120) AS billing_period,
+               bc.billing_month, TO_CHAR(bc.billing_month, 'YYYY-MM') AS billing_period,
                u.user_id, u.full_name
         {base_from}
         {where_sql}
         ORDER BY i.created_at DESC, i.invoice_id DESC
-        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+        OFFSET %s LIMIT %s
         """,
         tuple(params + [skip, page_size]),
     )
@@ -274,31 +277,31 @@ def admin_list_invoices(
 
 
 @router.get("/admin/invoices/{invoice_id}")
-def admin_invoice_detail(invoice_id: int, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_invoice_detail(invoice_id: int, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     row = query_one(
         conn,
         """
         SELECT i.*, r.room_code, u.full_name, bc.billing_month,
-               CONVERT(VARCHAR(7), bc.billing_month, 120) AS billing_period
-        FROM dbo.Invoices i
-        JOIN dbo.Rooms r ON r.room_id = i.room_id
-        JOIN dbo.Users u ON u.user_id = i.user_id
-        JOIN dbo.BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
-        WHERE i.invoice_id = ?
+               TO_CHAR(bc.billing_month, 'YYYY-MM') AS billing_period
+        FROM Invoices i
+        JOIN Rooms r ON r.room_id = i.room_id
+        JOIN Users u ON u.user_id = i.user_id
+        JOIN BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
+        WHERE i.invoice_id = %s
         """,
         (invoice_id,),
     )
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy hóa đơn.")
-    row["items"] = query_all(conn, "SELECT * FROM dbo.InvoiceItems WHERE invoice_id = ? ORDER BY item_id ASC", (invoice_id,))
+    row["items"] = query_all(conn, "SELECT * FROM InvoiceItems WHERE invoice_id = %s ORDER BY item_id ASC", (invoice_id,))
     return row
 
 
 @router.post("/admin/invoices", status_code=201)
-def admin_create_invoice(payload: CreateInvoiceRequest, admin_user: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_create_invoice(payload: CreateInvoiceRequest, admin_user: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     reg = query_one(
         conn,
-        "SELECT TOP (1) registration_id, user_id FROM dbo.RoomRegistrations WHERE room_id = ? AND status = N'ACTIVE' ORDER BY registration_id DESC",
+        "SELECT registration_id, user_id FROM RoomRegistrations WHERE room_id = %s AND status = 'ACTIVE' ORDER BY registration_id DESC LIMIT 1",
         (payload.room_id,),
     )
     if not reg:
@@ -310,17 +313,17 @@ def admin_create_invoice(payload: CreateInvoiceRequest, admin_user: dict = Depen
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.Invoices (invoice_code, room_id, registration_id, user_id, billing_cycle_id, invoice_type, status, total_amount, paid_amount, is_demo, due_date, note, created_by)
-        OUTPUT INSERTED.invoice_id
-        VALUES (?, ?, ?, ?, ?, ?, N'UNPAID', ?, 0, ?, ?, ?, ?)
+        INSERT INTO Invoices (invoice_code, room_id, registration_id, user_id, billing_cycle_id, invoice_type, status, total_amount, paid_amount, is_demo, due_date, note, created_by)
+        VALUES (%s, %s, %s, %s, %s, %s, 'UNPAID', %s, 0, %s, %s, %s, %s)
+        RETURNING invoice_id
         """,
-        (inv_code, payload.room_id, reg["registration_id"], reg["user_id"], cycle_id, payload.invoice_type, total_amount, 1 if payload.is_demo else 0, payload.due_date, payload.note, int(admin_user["user_id"])),
+        (inv_code, payload.room_id, reg["registration_id"], reg["user_id"], cycle_id, payload.invoice_type, total_amount, bool(payload.is_demo), payload.due_date, payload.note, int(admin_user["user_id"])),
     )
     inv_id = int(cur.fetchone()[0])
     for it in payload.items:
         q_label = it.quantity_label or f"{int(it.quantity) if it.quantity == int(it.quantity) else it.quantity} {it.unit or ''}".strip()
         cur.execute(
-            "INSERT INTO dbo.InvoiceItems (invoice_id, fee_type, description, quantity, quantity_label, unit_price, unit) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO InvoiceItems (invoice_id, fee_type, description, quantity, quantity_label, unit_price, unit) VALUES (%s, %s, %s, %s, %s, %s, %s)",
             (inv_id, it.fee_type, it.description, it.quantity, q_label, it.unit_price, it.unit),
         )
     conn.commit()
@@ -328,22 +331,23 @@ def admin_create_invoice(payload: CreateInvoiceRequest, admin_user: dict = Depen
 
 
 @router.post("/admin/invoices/period-issue", status_code=201)
-def admin_period_issue(payload: PeriodIssueRequest, admin_user: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_period_issue(payload: PeriodIssueRequest, admin_user: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     reg = query_one(
         conn,
         """
-        SELECT TOP (1) rr.registration_id, rr.user_id, r.room_code, r.rent_price
-        FROM dbo.RoomRegistrations rr
-        JOIN dbo.Rooms r ON r.room_id = rr.room_id
-        WHERE rr.room_id = ? AND rr.status = N'ACTIVE'
+        SELECT rr.registration_id, rr.user_id, r.room_code, r.rent_price
+        FROM RoomRegistrations rr
+        JOIN Rooms r ON r.room_id = rr.room_id
+        WHERE rr.room_id = %s AND rr.status = 'ACTIVE'
         ORDER BY rr.registration_id DESC
+        LIMIT 1
         """,
         (payload.room_id,),
     )
     if not reg:
         raise HTTPException(status_code=400, detail="Phòng chưa có cư dân đang ở.")
 
-    pricing_rows = query_all(conn, "SELECT fee_code, unit_price FROM dbo.PricingConfigs")
+    pricing_rows = query_all(conn, "SELECT fee_code, unit_price FROM PricingConfigs")
     prices = {p["fee_code"]: float(p["unit_price"]) for p in pricing_rows}
 
     items: list[InvoiceItemIn] = []
@@ -378,8 +382,8 @@ def admin_period_issue(payload: PeriodIssueRequest, admin_user: dict = Depends(r
 
 
 @router.put("/admin/invoices/{invoice_id}")
-def admin_update_invoice(invoice_id: int, payload: UpdateInvoiceRequest, admin_user: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
-    inv = query_one(conn, "SELECT status, paid_amount FROM dbo.Invoices WHERE invoice_id = ?", (invoice_id,))
+def admin_update_invoice(invoice_id: int, payload: UpdateInvoiceRequest, admin_user: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
+    inv = query_one(conn, "SELECT status, paid_amount FROM Invoices WHERE invoice_id = %s", (invoice_id,))
     if not inv:
         raise HTTPException(status_code=404, detail="Không tìm thấy hóa đơn.")
     if inv["status"] == "PAID":
@@ -388,32 +392,32 @@ def admin_update_invoice(invoice_id: int, payload: UpdateInvoiceRequest, admin_u
     updates = []
     params = []
     if payload.due_date is not None:
-        updates.append("due_date = ?")
+        updates.append("due_date = %s")
         params.append(payload.due_date)
     if payload.note is not None:
-        updates.append("note = ?")
+        updates.append("note = %s")
         params.append(payload.note)
     if payload.status is not None and payload.status.upper() in ("UNPAID", "PARTIAL", "OVERDUE", "CANCELLED"):
-        updates.append("status = ?")
+        updates.append("status = %s")
         params.append(payload.status.upper())
 
     if payload.items is not None and len(payload.items) > 0:
-        execute(conn, "DELETE FROM dbo.InvoiceItems WHERE invoice_id = ?", (invoice_id,))
+        execute(conn, "DELETE FROM InvoiceItems WHERE invoice_id = %s", (invoice_id,))
         cur = conn.cursor()
         total_amount = Decimal("0")
         for it in payload.items:
             total_amount += Decimal(str(it.quantity)) * Decimal(str(it.unit_price))
             q_label = it.quantity_label or f"{int(it.quantity) if it.quantity == int(it.quantity) else it.quantity} {it.unit or ''}".strip()
             cur.execute(
-                "INSERT INTO dbo.InvoiceItems (invoice_id, fee_type, description, quantity, quantity_label, unit_price, unit) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO InvoiceItems (invoice_id, fee_type, description, quantity, quantity_label, unit_price, unit) VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 (invoice_id, it.fee_type, it.description, it.quantity, q_label, it.unit_price, it.unit),
             )
-        updates.append("total_amount = ?")
+        updates.append("total_amount = %s")
         params.append(total_amount)
 
     if updates:
         params.append(invoice_id)
-        execute(conn, f"UPDATE dbo.Invoices SET {', '.join(updates)} WHERE invoice_id = ?", tuple(params))
+        execute(conn, f"UPDATE Invoices SET {', '.join(updates)} WHERE invoice_id = %s", tuple(params))
     conn.commit()
     return admin_invoice_detail(invoice_id, admin_user, conn)
 
@@ -421,10 +425,10 @@ def admin_update_invoice(invoice_id: int, payload: UpdateInvoiceRequest, admin_u
 @router.patch("/admin/invoices/{invoice_id}/cancel")
 @router.post("/admin/invoices/{invoice_id}/cancel")
 @router.delete("/admin/invoices/{invoice_id}")
-def admin_cancel_invoice(invoice_id: int, _: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_cancel_invoice(invoice_id: int, _: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     affected = execute(
         conn,
-        "UPDATE dbo.Invoices SET status = N'CANCELLED' WHERE invoice_id = ? AND status IN (N'UNPAID', N'PARTIAL', N'OVERDUE')",
+        "UPDATE Invoices SET status = 'CANCELLED' WHERE invoice_id = %s AND status IN ('UNPAID', 'PARTIAL', 'OVERDUE')",
         (invoice_id,),
         commit=True,
     )
@@ -434,29 +438,31 @@ def admin_cancel_invoice(invoice_id: int, _: dict = Depends(require_admin), conn
 
 
 @router.get("/admin/reconciliation")
-def admin_reconciliation(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_reconciliation(_: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     sepay = query_all(
         conn,
         """
-        SELECT TOP (200) st.sepay_record_id, st.payment_code, st.sepay_tx_id, st.transfer_amount,
+        SELECT st.sepay_record_id, st.payment_code, st.sepay_tx_id, st.transfer_amount,
                st.content, st.status, st.received_at, pa.invoice_id, i.invoice_code, r.room_code
-        FROM dbo.SepayTransactions st
-        LEFT JOIN dbo.PaymentAttempts pa ON pa.payment_id = st.payment_id
-        LEFT JOIN dbo.Invoices i ON i.invoice_id = pa.invoice_id
-        LEFT JOIN dbo.Rooms r ON r.room_id = i.room_id
+        FROM SepayTransactions st
+        LEFT JOIN PaymentAttempts pa ON pa.payment_id = st.payment_id
+        LEFT JOIN Invoices i ON i.invoice_id = pa.invoice_id
+        LEFT JOIN Rooms r ON r.room_id = i.room_id
         ORDER BY st.received_at DESC
+        LIMIT 200
         """,
     )
     attempts = query_all(
         conn,
         """
-        SELECT TOP (200) pa.payment_id, pa.payment_code, pa.invoice_id, i.invoice_code, r.room_code,
+        SELECT pa.payment_id, pa.payment_code, pa.invoice_id, i.invoice_code, r.room_code,
                u.full_name, pa.method, pa.total_amount, pa.status, pa.created_at, pa.paid_at
-        FROM dbo.PaymentAttempts pa
-        JOIN dbo.Invoices i ON i.invoice_id = pa.invoice_id
-        JOIN dbo.Rooms r ON r.room_id = i.room_id
-        JOIN dbo.Users u ON u.user_id = pa.user_id
+        FROM PaymentAttempts pa
+        JOIN Invoices i ON i.invoice_id = pa.invoice_id
+        JOIN Rooms r ON r.room_id = i.room_id
+        JOIN Users u ON u.user_id = pa.user_id
         ORDER BY pa.created_at DESC
+        LIMIT 200
         """,
     )
     return {"sepay_transactions": sepay, "payment_attempts": attempts}
@@ -468,10 +474,10 @@ def admin_confirm_cash(
     payload: ReconcileConfirmRequest | None = None,
     invoice_id: int | None = None,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     target_id = invoice_id or (payload.invoice_id if payload else 0)
-    inv = query_one(conn, "SELECT invoice_id, user_id, total_amount, paid_amount, remaining_amount, status FROM dbo.Invoices WHERE invoice_id = ?", (target_id,))
+    inv = query_one(conn, "SELECT invoice_id, user_id, total_amount, paid_amount, remaining_amount, status FROM Invoices WHERE invoice_id = %s", (target_id,))
     if not inv:
         raise HTTPException(status_code=404, detail="Không tìm thấy hóa đơn.")
     if inv["status"] == "PAID" or Decimal(str(inv["remaining_amount"])) <= 0:
@@ -484,15 +490,15 @@ def admin_confirm_cash(
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.PaymentAttempts (transaction_code, payment_code, user_id, invoice_id, method, total_amount, status, paid_at)
-        OUTPUT INSERTED.payment_id
-        VALUES (?, ?, ?, ?, N'CASH', ?, N'SUCCESS', SYSDATETIMEOFFSET())
+        INSERT INTO PaymentAttempts (transaction_code, payment_code, user_id, invoice_id, method, total_amount, status, paid_at)
+        VALUES (%s, %s, %s, %s, 'CASH', %s, 'SUCCESS', NOW())
+        RETURNING payment_id
         """,
         (tx_code, tx_code, inv["user_id"], target_id, rem),
     )
     pa_id = int(cur.fetchone()[0])
     cur.execute(
-        "UPDATE dbo.Invoices SET paid_amount = total_amount, status = N'PAID', paid_payment_id = ?, paid_at = SYSDATETIMEOFFSET() WHERE invoice_id = ?",
+        "UPDATE Invoices SET paid_amount = total_amount, status = 'PAID', paid_payment_id = %s, paid_at = NOW() WHERE invoice_id = %s",
         (pa_id, target_id),
     )
     _on_invoice_paid(cur, target_id)
@@ -501,16 +507,16 @@ def admin_confirm_cash(
 
 
 @router.get("/admin/debts/by-room")
-def admin_debts_by_room(_: dict = Depends(require_admin), conn: pyodbc.Connection = Depends(get_db)):
+def admin_debts_by_room(_: dict = Depends(require_admin), conn: PgConnection = Depends(get_db)):
     items = query_all(
         conn,
         """
         SELECT r.room_code,
-               COUNT_BIG(*) AS unpaid_count,
+               COUNT(*) AS unpaid_count,
                COALESCE(SUM(i.remaining_amount), 0) AS outstanding
-        FROM dbo.Invoices i
-        JOIN dbo.Rooms r ON r.room_id = i.room_id
-        WHERE i.status IN (N'UNPAID', N'PARTIAL', N'OVERDUE') AND i.remaining_amount > 0
+        FROM Invoices i
+        JOIN Rooms r ON r.room_id = i.room_id
+        WHERE i.status IN ('UNPAID', 'PARTIAL', 'OVERDUE') AND i.remaining_amount > 0
         GROUP BY r.room_code
         ORDER BY outstanding DESC, r.room_code ASC
         """,
@@ -528,32 +534,32 @@ def user_invoices(
     page: int = Query(1, ge=1),
     page_size: int = Query(15, ge=1, le=1000),
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     cleanup_overdue_service_invoices(conn)
     ensure_fixed_services_and_monthly_invoices(conn)
     uid = int(current_user["user_id"])
-    where = ["i.user_id = ?", "i.status <> N'CANCELLED'"]
+    where = ["i.user_id = %s", "i.status <> 'CANCELLED'"]
     params: list = [uid]
     if status:
-        where.append("i.status = ?")
+        where.append("i.status = %s")
         params.append(status.upper())
     if month and month.strip():
-        where.append("CONVERT(VARCHAR(7), bc.billing_month, 120) = ?")
+        where.append("TO_CHAR(bc.billing_month, 'YYYY-MM') = %s")
         params.append(month.strip()[:7])
     if q and q.strip():
         like = f"%{q.strip()}%"
-        where.append("(i.invoice_code LIKE ? OR i.note LIKE ?)")
+        where.append("(i.invoice_code ILIKE %s OR i.note ILIKE %s)")
         params.extend([like, like])
 
     where_sql = " WHERE " + " AND ".join(where)
     base_from = """
-        FROM dbo.Invoices i
-        JOIN dbo.Rooms r ON r.room_id = i.room_id
-        JOIN dbo.BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
+        FROM Invoices i
+        JOIN Rooms r ON r.room_id = i.room_id
+        JOIN BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
     """
 
-    total = query_one(conn, f"SELECT COUNT_BIG(*) AS cnt {base_from} {where_sql}", tuple(params))["cnt"] or 0
+    total = query_one(conn, f"SELECT COUNT(*) AS cnt {base_from} {where_sql}", tuple(params))["cnt"] or 0
     skip = (page - 1) * page_size
     items = query_all(
         conn,
@@ -561,11 +567,11 @@ def user_invoices(
         SELECT i.invoice_id, i.invoice_code, i.invoice_type, i.status,
                i.total_amount, i.paid_amount, i.remaining_amount, i.is_demo,
                i.due_date, i.created_at, i.paid_at, i.note, r.room_code, bc.billing_month,
-               CONVERT(VARCHAR(7), bc.billing_month, 120) AS billing_period
+               TO_CHAR(bc.billing_month, 'YYYY-MM') AS billing_period
         {base_from}
         {where_sql}
         ORDER BY i.created_at DESC, i.invoice_id DESC
-        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+        OFFSET %s LIMIT %s
         """,
         tuple(params + [skip, page_size]),
     )
@@ -573,12 +579,12 @@ def user_invoices(
     stats = query_one(
         conn,
         """
-        SELECT COALESCE(SUM(CASE WHEN status IN (N'UNPAID', N'PARTIAL', N'OVERDUE') THEN 1 ELSE 0 END), 0) AS unpaid,
-               COALESCE(SUM(CASE WHEN status = N'PAID' THEN 1 ELSE 0 END), 0) AS paid,
+        SELECT COALESCE(SUM(CASE WHEN status IN ('UNPAID', 'PARTIAL', 'OVERDUE') THEN 1 ELSE 0 END), 0) AS unpaid,
+               COALESCE(SUM(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END), 0) AS paid,
                COALESCE(SUM(remaining_amount), 0) AS outstanding,
-               MIN(CASE WHEN status IN (N'UNPAID', N'PARTIAL', N'OVERDUE') THEN due_date ELSE NULL END) AS nearest_due
-        FROM dbo.Invoices
-        WHERE user_id = ? AND status <> N'CANCELLED'
+               MIN(CASE WHEN status IN ('UNPAID', 'PARTIAL', 'OVERDUE') THEN due_date ELSE NULL END) AS nearest_due
+        FROM Invoices
+        WHERE user_id = %s AND status <> 'CANCELLED'
         """,
         (uid,),
     ) or {}
@@ -591,7 +597,7 @@ def user_invoices(
 
     periods = query_all(
         conn,
-        "SELECT DISTINCT CONVERT(VARCHAR(7), bc.billing_month, 120) AS period FROM dbo.Invoices i JOIN dbo.BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id WHERE i.user_id = ? ORDER BY period DESC",
+        "SELECT DISTINCT TO_CHAR(bc.billing_month, 'YYYY-MM') AS period FROM Invoices i JOIN BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id WHERE i.user_id = %s ORDER BY period DESC",
         (uid,),
     )
     return {"items": items, "total": total, "page": page, "page_size": page_size, "stats": stats, "periods": [p["period"] for p in periods]}
@@ -599,22 +605,22 @@ def user_invoices(
 
 @router.get("/user/invoices/{invoice_id}")
 @router.get("/me/invoices/{invoice_id}")
-def user_invoice_detail(invoice_id: int, current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def user_invoice_detail(invoice_id: int, current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     row = query_one(
         conn,
         """
         SELECT i.*, r.room_code, bc.billing_month,
-               CONVERT(VARCHAR(7), bc.billing_month, 120) AS billing_period
-        FROM dbo.Invoices i
-        JOIN dbo.Rooms r ON r.room_id = i.room_id
-        JOIN dbo.BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
-        WHERE i.invoice_id = ? AND i.user_id = ? AND i.status <> N'CANCELLED'
+               TO_CHAR(bc.billing_month, 'YYYY-MM') AS billing_period
+        FROM Invoices i
+        JOIN Rooms r ON r.room_id = i.room_id
+        JOIN BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
+        WHERE i.invoice_id = %s AND i.user_id = %s AND i.status <> 'CANCELLED'
         """,
         (invoice_id, int(current_user["user_id"])),
     )
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy hóa đơn.")
-    row["items"] = query_all(conn, "SELECT * FROM dbo.InvoiceItems WHERE invoice_id = ? ORDER BY item_id ASC", (invoice_id,))
+    row["items"] = query_all(conn, "SELECT * FROM InvoiceItems WHERE invoice_id = %s ORDER BY item_id ASC", (invoice_id,))
     return row
 
 
@@ -629,10 +635,10 @@ def _vietqr_settings() -> tuple[str, str, str, str]:
     return bank_id, account_no, account_name, prefix
 
 
-def _generate_payment_code(conn: pyodbc.Connection, prefix: str, invoice_id: int) -> str:
+def _generate_payment_code(conn: PgConnection, prefix: str, invoice_id: int) -> str:
     candidate = f"{prefix}{invoice_id}"
     for _ in range(10):
-        exists = query_one(conn, "SELECT TOP (1) payment_id FROM dbo.PaymentAttempts WHERE transaction_code = ? OR payment_code = ?", (candidate, candidate))
+        exists = query_one(conn, "SELECT payment_id FROM PaymentAttempts WHERE transaction_code = %s OR payment_code = %s LIMIT 1", (candidate, candidate))
         if not exists:
             return candidate
         candidate = f"{prefix}{invoice_id}{secrets.token_hex(2).upper()}"
@@ -644,18 +650,31 @@ def _local_qr_url(bank_id: str, account_no: str, amount: Decimal, payment_code: 
 
 
 @router.get("/invoices/{ma_hd}/qr")
-def get_invoice_vietqr(ma_hd: str, current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def get_invoice_vietqr(ma_hd: str, current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     bank_id, account_no, account_name, _ = _vietqr_settings()
     key = ma_hd.strip()
-    inv = query_one(
-        conn,
-        """
-        SELECT TOP (1) i.invoice_id, i.invoice_code, i.status, i.total_amount, i.paid_amount, i.remaining_amount, i.user_id
-        FROM dbo.Invoices i
-        WHERE i.invoice_code = ? OR (TRY_CAST(? AS BIGINT) IS NOT NULL AND i.invoice_id = TRY_CAST(? AS BIGINT))
-        """,
-        (key, key, key),
-    )
+    if key.isdigit():
+        inv = query_one(
+            conn,
+            """
+            SELECT i.invoice_id, i.invoice_code, i.status, i.total_amount, i.paid_amount, i.remaining_amount, i.user_id
+            FROM Invoices i
+            WHERE i.invoice_code = %s OR i.invoice_id = %s
+            LIMIT 1
+            """,
+            (key, int(key)),
+        )
+    else:
+        inv = query_one(
+            conn,
+            """
+            SELECT i.invoice_id, i.invoice_code, i.status, i.total_amount, i.paid_amount, i.remaining_amount, i.user_id
+            FROM Invoices i
+            WHERE i.invoice_code = %s
+            LIMIT 1
+            """,
+            (key,),
+        )
     if not inv:
         raise HTTPException(status_code=404, detail="Không tìm thấy hóa đơn.")
     if str(current_user["role"]).upper() != "ADMIN" and int(inv["user_id"]) != int(current_user["user_id"]):
@@ -678,17 +697,30 @@ def get_invoice_vietqr(ma_hd: str, current_user: dict = Depends(get_current_user
 
 
 @router.get("/invoices/{ma_hd}/status")
-def get_invoice_status(ma_hd: str, current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def get_invoice_status(ma_hd: str, current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     key = ma_hd.strip()
-    inv = query_one(
-        conn,
-        """
-        SELECT TOP (1) invoice_id, invoice_code, status, total_amount, paid_amount, remaining_amount, paid_at, user_id
-        FROM dbo.Invoices
-        WHERE invoice_code = ? OR (TRY_CAST(? AS BIGINT) IS NOT NULL AND invoice_id = TRY_CAST(? AS BIGINT))
-        """,
-        (key, key, key),
-    )
+    if key.isdigit():
+        inv = query_one(
+            conn,
+            """
+            SELECT invoice_id, invoice_code, status, total_amount, paid_amount, remaining_amount, paid_at, user_id
+            FROM Invoices
+            WHERE invoice_code = %s OR invoice_id = %s
+            LIMIT 1
+            """,
+            (key, int(key)),
+        )
+    else:
+        inv = query_one(
+            conn,
+            """
+            SELECT invoice_id, invoice_code, status, total_amount, paid_amount, remaining_amount, paid_at, user_id
+            FROM Invoices
+            WHERE invoice_code = %s
+            LIMIT 1
+            """,
+            (key,),
+        )
     if not inv:
         raise HTTPException(status_code=404, detail="Không tìm thấy hóa đơn.")
     if str(current_user["role"]).upper() != "ADMIN" and int(inv["user_id"]) != int(current_user["user_id"]):
@@ -699,18 +731,18 @@ def get_invoice_status(ma_hd: str, current_user: dict = Depends(get_current_user
 @router.post("/payments/create-qr", status_code=201)
 @router.post("/me/payment-attempts", status_code=201)
 @router.post("/me/payments", status_code=201)
-def create_vietqr_payment(payload: StartPaymentIn, current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def create_vietqr_payment(payload: StartPaymentIn, current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     uid = int(current_user["user_id"])
     bank_id, account_no, account_name, prefix = _vietqr_settings()
     inv = query_one(
         conn,
         """
         SELECT i.invoice_id, i.invoice_code, i.status, i.total_amount, i.paid_amount, i.remaining_amount,
-               i.due_date, r.room_code, CONVERT(VARCHAR(7), bc.billing_month, 120) AS billing_period
-        FROM dbo.Invoices i
-        JOIN dbo.Rooms r ON r.room_id = i.room_id
-        JOIN dbo.BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
-        WHERE i.invoice_id = ? AND i.user_id = ?
+               i.due_date, r.room_code, TO_CHAR(bc.billing_month, 'YYYY-MM') AS billing_period
+        FROM Invoices i
+        JOIN Rooms r ON r.room_id = i.room_id
+        JOIN BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
+        WHERE i.invoice_id = %s AND i.user_id = %s
         """,
         (payload.invoice_id, uid),
     )
@@ -728,23 +760,23 @@ def create_vietqr_payment(payload: StartPaymentIn, current_user: dict = Depends(
 
     existing = query_one(
         conn,
-        "SELECT TOP (1) payment_id, payment_code FROM dbo.PaymentAttempts WHERE invoice_id = ? AND status = N'PENDING' AND total_amount = ? ORDER BY payment_id DESC",
+        "SELECT payment_id, payment_code FROM PaymentAttempts WHERE invoice_id = %s AND status = 'PENDING' AND total_amount = %s ORDER BY payment_id DESC LIMIT 1",
         (payload.invoice_id, amount),
     )
     if existing:
         payment_id = int(existing["payment_id"])
         payment_code = str(existing["payment_code"])
         qr_url = _local_qr_url(bank_id, account_no, amount, payment_code)
-        execute(conn, "UPDATE dbo.PaymentAttempts SET qr_url = ? WHERE payment_id = ?", (qr_url, payment_id), commit=True)
+        execute(conn, "UPDATE PaymentAttempts SET qr_url = %s WHERE payment_id = %s", (qr_url, payment_id), commit=True)
     else:
         payment_code = _generate_payment_code(conn, prefix, payload.invoice_id)
         qr_url = _local_qr_url(bank_id, account_no, amount, payment_code)
         cur = conn.cursor()
         cur.execute(
             """
-            INSERT INTO dbo.PaymentAttempts (transaction_code, payment_code, user_id, invoice_id, method, total_amount, qr_url, status)
-            OUTPUT INSERTED.payment_id
-            VALUES (?, ?, ?, ?, N'VIETQR', ?, ?, N'PENDING')
+            INSERT INTO PaymentAttempts (transaction_code, payment_code, user_id, invoice_id, method, total_amount, qr_url, status)
+            VALUES (%s, %s, %s, %s, 'VIETQR', %s, %s, 'PENDING')
+            RETURNING payment_id
             """,
             (payment_code, payment_code, uid, payload.invoice_id, amount, qr_url),
         )
@@ -772,18 +804,19 @@ def create_vietqr_payment(payload: StartPaymentIn, current_user: dict = Depends(
 
 
 @router.get("/payments/status/{payment_code}")
-def payment_status_by_code(payment_code: str, _: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def payment_status_by_code(payment_code: str, _: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     row = query_one(
         conn,
         """
         SELECT pa.payment_id, pa.payment_code, pa.status, pa.total_amount, pa.paid_at, pa.qr_url,
                i.status AS invoice_status, i.paid_amount AS invoice_paid_amount, i.remaining_amount AS invoice_remaining_amount,
                st.sepay_tx_id
-        FROM dbo.PaymentAttempts pa
-        JOIN dbo.Invoices i ON i.invoice_id = pa.invoice_id
-        LEFT JOIN dbo.SepayTransactions st ON st.payment_id = pa.payment_id
-        WHERE pa.payment_code = ?
+        FROM PaymentAttempts pa
+        JOIN Invoices i ON i.invoice_id = pa.invoice_id
+        LEFT JOIN SepayTransactions st ON st.payment_id = pa.payment_id
+        WHERE pa.payment_code = %s
         ORDER BY pa.payment_id DESC
+        LIMIT 1
         """,
         (payment_code.strip().upper(),),
     )
@@ -794,14 +827,14 @@ def payment_status_by_code(payment_code: str, _: dict = Depends(get_current_user
 
 
 @router.get("/payments/{payment_id}/status")
-def payment_status(payment_id: int, _: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def payment_status(payment_id: int, _: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     row = query_one(
         conn,
         """
         SELECT pa.payment_id, pa.payment_code, pa.status, pa.total_amount, pa.paid_at, pa.qr_url, st.sepay_tx_id
-        FROM dbo.PaymentAttempts pa
-        LEFT JOIN dbo.SepayTransactions st ON st.payment_id = pa.payment_id
-        WHERE pa.payment_id = ?
+        FROM PaymentAttempts pa
+        LEFT JOIN SepayTransactions st ON st.payment_id = pa.payment_id
+        WHERE pa.payment_id = %s
         """,
         (payment_id,),
     )
@@ -813,16 +846,17 @@ def payment_status(payment_id: int, _: dict = Depends(get_current_user), conn: p
 
 @router.get("/payments/history")
 @router.get("/me/payment-attempts")
-def my_payment_history(current_user: dict = Depends(get_current_user), conn: pyodbc.Connection = Depends(get_db)):
+def my_payment_history(current_user: dict = Depends(get_current_user), conn: PgConnection = Depends(get_db)):
     items = query_all(
         conn,
         """
-        SELECT TOP (100) pa.payment_id, pa.payment_code AS reference, pa.invoice_id, i.invoice_code,
+        SELECT pa.payment_id, pa.payment_code AS reference, pa.invoice_id, i.invoice_code,
                pa.method AS provider, pa.total_amount AS expected_amount, pa.status, pa.created_at, pa.paid_at
-        FROM dbo.PaymentAttempts pa
-        JOIN dbo.Invoices i ON i.invoice_id = pa.invoice_id
-        WHERE pa.user_id = ?
+        FROM PaymentAttempts pa
+        JOIN Invoices i ON i.invoice_id = pa.invoice_id
+        WHERE pa.user_id = %s
         ORDER BY pa.created_at DESC
+        LIMIT 100
         """,
         (int(current_user["user_id"]),),
     )
@@ -884,7 +918,7 @@ def local_vietqr_png(bank_id: str = "MB", account_no: str = "", amount: int = 0,
 
 @router.post("/webhooks/sepay")
 @router.post("/payments/sepay-webhook")
-async def sepay_webhook(request: Request, conn: pyodbc.Connection = Depends(get_db)):
+async def sepay_webhook(request: Request, conn: PgConnection = Depends(get_db)):
     expected_key = settings.SEPAY_API_KEY
     if expected_key:
         auth_header = request.headers.get("Authorization", "").strip()
@@ -905,7 +939,7 @@ async def sepay_webhook(request: Request, conn: pyodbc.Connection = Depends(get_
     sepay_raw_id = payload.get("id")
     sepay_tx_id = str(sepay_raw_id).strip() if sepay_raw_id is not None else None
     if sepay_tx_id:
-        dup = query_one(conn, "SELECT sepay_record_id FROM dbo.SepayTransactions WHERE sepay_tx_id = ?", (sepay_tx_id,))
+        dup = query_one(conn, "SELECT sepay_record_id FROM SepayTransactions WHERE sepay_tx_id = %s", (sepay_tx_id,))
         if dup:
             return {"success": True}
 
@@ -924,10 +958,10 @@ async def sepay_webhook(request: Request, conn: pyodbc.Connection = Depends(get_
         """
         SELECT pa.payment_id, pa.payment_code, pa.total_amount, pa.invoice_id,
                i.total_amount AS inv_total, i.paid_amount AS inv_paid
-        FROM dbo.PaymentAttempts pa
-        JOIN dbo.Invoices i ON i.invoice_id = pa.invoice_id
-        WHERE pa.status = N'PENDING'
-        ORDER BY LEN(pa.payment_code) DESC, pa.payment_id DESC
+        FROM PaymentAttempts pa
+        JOIN Invoices i ON i.invoice_id = pa.invoice_id
+        WHERE pa.status = 'PENDING'
+        ORDER BY LENGTH(pa.payment_code) DESC, pa.payment_id DESC
         """,
     )
 
@@ -945,9 +979,9 @@ async def sepay_webhook(request: Request, conn: pyodbc.Connection = Depends(get_
             conn,
             """
             SELECT invoice_id, invoice_code, user_id, status, total_amount, paid_amount
-            FROM dbo.Invoices
-            WHERE status IN (N'UNPAID', N'PARTIAL', N'OVERDUE')
-            ORDER BY LEN(invoice_code) DESC, invoice_id DESC
+            FROM Invoices
+            WHERE status IN ('UNPAID', 'PARTIAL', 'OVERDUE')
+            ORDER BY LENGTH(invoice_code) DESC, invoice_id DESC
             """,
         )
         inv_matched = None
@@ -967,18 +1001,18 @@ async def sepay_webhook(request: Request, conn: pyodbc.Connection = Depends(get_
             cur = conn.cursor()
             cur.execute(
                 """
-                INSERT INTO dbo.SepayTransactions (payment_id, payment_code, sepay_tx_id, transfer_amount, content, status, raw_payload)
-                VALUES (NULL, ?, ?, ?, ?, N'MATCHED', ?)
+                INSERT INTO SepayTransactions (payment_id, payment_code, sepay_tx_id, transfer_amount, content, status, raw_payload)
+                VALUES (NULL, %s, %s, %s, %s, 'MATCHED', %s)
                 """,
                 (inv_code_found, sepay_tx_id, transfer_amount, content[:500], json.dumps(payload, ensure_ascii=False)),
             )
             cur.execute(
                 """
-                UPDATE dbo.Invoices
-                SET paid_amount = ?,
-                    status = ?,
-                    paid_at = CASE WHEN ? = N'PAID' THEN SYSDATETIMEOFFSET() ELSE paid_at END
-                WHERE invoice_id = ? AND status IN (N'UNPAID', N'PARTIAL', N'OVERDUE')
+                UPDATE Invoices
+                SET paid_amount = %s,
+                    status = %s,
+                    paid_at = CASE WHEN %s = 'PAID' THEN NOW() ELSE paid_at END
+                WHERE invoice_id = %s AND status IN ('UNPAID', 'PARTIAL', 'OVERDUE')
                 """,
                 (new_paid, new_status, new_status, inv_id),
             )
@@ -991,13 +1025,13 @@ async def sepay_webhook(request: Request, conn: pyodbc.Connection = Depends(get_
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.SepayTransactions (payment_id, payment_code, sepay_tx_id, transfer_amount, content, status, raw_payload)
-        VALUES (?, ?, ?, ?, ?, N'MATCHED', ?)
+        INSERT INTO SepayTransactions (payment_id, payment_code, sepay_tx_id, transfer_amount, content, status, raw_payload)
+        VALUES (%s, %s, %s, %s, %s, 'MATCHED', %s)
         """,
         (matched["payment_id"], matched["payment_code"], sepay_tx_id, transfer_amount, content[:500], json.dumps(payload, ensure_ascii=False)),
     )
     cur.execute(
-        "UPDATE dbo.PaymentAttempts SET status = N'PAID', paid_at = SYSDATETIMEOFFSET() WHERE payment_id = ? AND status = N'PENDING'",
+        "UPDATE PaymentAttempts SET status = 'PAID', paid_at = NOW() WHERE payment_id = %s AND status = 'PENDING'",
         (matched["payment_id"],),
     )
 
@@ -1006,12 +1040,12 @@ async def sepay_webhook(request: Request, conn: pyodbc.Connection = Depends(get_
     new_status = "PAID" if new_paid >= inv_total else "PARTIAL"
     cur.execute(
         """
-        UPDATE dbo.Invoices
-        SET paid_amount = ?,
-            status = ?,
-            paid_payment_id = ?,
-            paid_at = CASE WHEN ? = N'PAID' THEN SYSDATETIMEOFFSET() ELSE paid_at END
-        WHERE invoice_id = ? AND status IN (N'UNPAID', N'PARTIAL', N'OVERDUE')
+        UPDATE Invoices
+        SET paid_amount = %s,
+            status = %s,
+            paid_payment_id = %s,
+            paid_at = CASE WHEN %s = 'PAID' THEN NOW() ELSE paid_at END
+        WHERE invoice_id = %s AND status IN ('UNPAID', 'PARTIAL', 'OVERDUE')
         """,
         (new_paid, new_status, matched["payment_id"], new_status, matched["invoice_id"]),
     )
@@ -1022,7 +1056,7 @@ async def sepay_webhook(request: Request, conn: pyodbc.Connection = Depends(get_
 
 
 def _query_paid_history(
-    conn: pyodbc.Connection,
+    conn: PgConnection,
     *,
     user_id: int | None = None,
     building_block: str | None = None,
@@ -1033,22 +1067,22 @@ def _query_paid_history(
 ) -> list[dict]:
     cleanup_overdue_service_invoices(conn)
     ensure_fixed_services_and_monthly_invoices(conn)
-    where = ["i.status = N'PAID'"]
+    where = ["i.status = 'PAID'"]
     params: list = []
     if user_id is not None:
-        where.append("i.user_id = ?")
+        where.append("i.user_id = %s")
         params.append(user_id)
     if building_block and building_block.upper() != "ALL":
-        where.append("r.building_block = ?")
+        where.append("r.building_block = %s")
         params.append(building_block.strip())
     if room_code and room_code.strip():
-        where.append("r.room_code LIKE ?")
+        where.append("r.room_code ILIKE %s")
         params.append(f"%{room_code.strip()}%")
     if from_date and from_date.strip():
-        where.append("CAST(i.paid_at AS DATE) >= ?")
+        where.append("CAST(i.paid_at AS DATE) >= %s")
         params.append(from_date.strip()[:10])
     if to_date and to_date.strip():
-        where.append("CAST(i.paid_at AS DATE) <= ?")
+        where.append("CAST(i.paid_at AS DATE) <= %s")
         params.append(to_date.strip()[:10])
 
     rows = query_all(
@@ -1057,7 +1091,7 @@ def _query_paid_history(
         SELECT i.invoice_id, i.invoice_code, i.invoice_type, i.service_action,
                i.total_amount AS invoice_total, i.paid_amount, i.paid_at,
                r.building_block, r.room_code, u.full_name AS resident_name,
-               FORMAT(bc.billing_month, 'MM/yyyy') AS period_label,
+               TO_CHAR(bc.billing_month, 'MM/YYYY') AS period_label,
                pa.payment_code, stx.sepay_tx_id,
                ii.item_id, ii.fee_type, ii.description AS item_description,
                ii.quantity, ii.quantity_label, ii.unit_price, ii.amount AS item_amount, ii.unit,
@@ -1065,18 +1099,18 @@ def _query_paid_history(
                sub.duration_value, s.service_name, s.service_code, s.service_type, s.billing_unit, s.is_metered,
                v.license_plate,
                mr.previous_index, mr.current_index, mr.usage_amount
-        FROM dbo.Invoices i
-        JOIN dbo.Rooms r ON r.room_id = i.room_id
-        JOIN dbo.Users u ON u.user_id = i.user_id
-        JOIN dbo.BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
-        LEFT JOIN dbo.PaymentAttempts pa ON pa.payment_id = i.paid_payment_id
-        LEFT JOIN dbo.SepayTransactions stx ON stx.payment_id = pa.payment_id
-        LEFT JOIN dbo.InvoiceItems ii ON ii.invoice_id = i.invoice_id
-        LEFT JOIN dbo.ServiceSubscriptions sub ON sub.subscription_id = COALESCE(ii.subscription_id, i.service_subscription_id)
-        LEFT JOIN dbo.Services s ON s.service_id = sub.service_id
+        FROM Invoices i
+        JOIN Rooms r ON r.room_id = i.room_id
+        JOIN Users u ON u.user_id = i.user_id
+        JOIN BillingCycles bc ON bc.billing_cycle_id = i.billing_cycle_id
+        LEFT JOIN PaymentAttempts pa ON pa.payment_id = i.paid_payment_id
+        LEFT JOIN SepayTransactions stx ON stx.payment_id = pa.payment_id
+        LEFT JOIN InvoiceItems ii ON ii.invoice_id = i.invoice_id
+        LEFT JOIN ServiceSubscriptions sub ON sub.subscription_id = COALESCE(ii.subscription_id, i.service_subscription_id)
+        LEFT JOIN Services s ON s.service_id = sub.service_id
             OR (s.service_code = ii.fee_type)
-        LEFT JOIN dbo.Vehicles v ON v.vehicle_id = sub.vehicle_id
-        LEFT JOIN dbo.MeterReadings mr ON mr.room_id = i.room_id
+        LEFT JOIN Vehicles v ON v.vehicle_id = sub.vehicle_id
+        LEFT JOIN MeterReadings mr ON mr.room_id = i.room_id
             AND mr.billing_cycle_id = i.billing_cycle_id
             AND mr.service_id = s.service_id
         WHERE {' AND '.join(where)}
@@ -1142,7 +1176,7 @@ def user_paid_history(
     from_date: str | None = None,
     to_date: str | None = None,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     items = _query_paid_history(
         conn,
@@ -1162,7 +1196,7 @@ def admin_paid_history(
     from_date: str | None = None,
     to_date: str | None = None,
     _: dict = Depends(require_admin),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     items = _query_paid_history(
         conn,

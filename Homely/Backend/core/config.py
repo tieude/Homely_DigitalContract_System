@@ -16,13 +16,13 @@ class Settings:
         o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()
     ]
 
-    # SQL Server
-    DB_SERVER: str = os.getenv("DB_SERVER", "localhost")
-    DB_NAME: str = os.getenv("DB_NAME", "Homely_Contract_DB")
-    DB_AUTH: str = os.getenv("DB_AUTH", "windows").lower()
-    DB_USER: str = os.getenv("DB_USER", "")
+    # PostgreSQL
+    DB_HOST: str = os.getenv("DB_HOST", "localhost")
+    DB_PORT: int = int(os.getenv("DB_PORT", "5432"))
+    DB_NAME: str = os.getenv("DB_NAME", "homely_contract_db")
+    DB_USER: str = os.getenv("DB_USER", "postgres")
     DB_PASSWORD: str = os.getenv("DB_PASSWORD", "")
-    SQLSERVER_ODBC_CONNECTION: str = os.getenv("SQLSERVER_ODBC_CONNECTION", "").strip()
+    DATABASE_URL: str = os.getenv("DATABASE_URL", "").strip()
 
     # JWT
     JWT_SECRET: str = os.getenv("JWT_SECRET", "homely_dev_secret_change_me_2026")
@@ -52,19 +52,16 @@ class Settings:
     # Uploads directory
     UPLOAD_DIR: Path = BASE_DIR / "uploads"
 
-    def build_conn_str(self) -> str:
-        if self.SQLSERVER_ODBC_CONNECTION:
-            return self.SQLSERVER_ODBC_CONNECTION
-        if self.DB_AUTH == "sql" and self.DB_USER:
-            return (
-                f"Driver={{ODBC Driver 18 for SQL Server}};Server={self.DB_SERVER};"
-                f"Database={self.DB_NAME};UID={self.DB_USER};PWD={self.DB_PASSWORD};"
-                f"Encrypt=yes;TrustServerCertificate=yes;"
-            )
-        return (
-            f"Driver={{ODBC Driver 18 for SQL Server}};Server={self.DB_SERVER};"
-            f"Database={self.DB_NAME};Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=yes;"
-        )
+    def build_conn_kwargs(self) -> dict:
+        if self.DATABASE_URL:
+            return {"dsn": self.DATABASE_URL}
+        return {
+            "host": self.DB_HOST,
+            "port": self.DB_PORT,
+            "dbname": self.DB_NAME,
+            "user": self.DB_USER,
+            "password": self.DB_PASSWORD,
+        }
 
 
 settings = Settings()

@@ -98,7 +98,10 @@ def health():
     db_ok = False
     try:
         conn = create_connection(autocommit=True)
-        conn.cursor().execute("SELECT 1").fetchone()
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        cur.fetchone()
+        cur.close()
         conn.close()
         db_ok = True
     except Exception:

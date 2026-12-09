@@ -8,7 +8,7 @@ import smtplib
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 import httpx
 from pydantic import BaseModel, Field
-import pyodbc
+from psycopg2.extensions import connection as PgConnection
 
 from core.config import settings
 from core.database import execute, get_db, query_one
@@ -111,7 +111,7 @@ class ResetPasswordRequest(BaseModel):
 
 
 def _issue_session_tokens(
-    conn: pyodbc.Connection,
+    conn: PgConnection,
     user: dict,
     request: Request,
     device_info: str | None = None,
@@ -148,7 +148,7 @@ def _issue_session_tokens(
 
 
 @router.post("/login")
-def login(payload: LoginRequest, request: Request, conn: pyodbc.Connection = Depends(get_db)):
+def login(payload: LoginRequest, request: Request, conn: PgConnection = Depends(get_db)):
     ident = payload.identifier.strip()
     ident_lower = ident.lower()
 
@@ -157,9 +157,9 @@ def login(payload: LoginRequest, request: Request, conn: pyodbc.Connection = Dep
         """
         SELECT user_id, username, email, password_hash, role, full_name, phone,
                cccd_masked, avatar_url, certificate_serial, is_active, status
-        FROM dbo.Users
+        FROM Users
         WHERE deleted_at IS NULL
-          AND (LOWER(username) = ? OR LOWER(email) = ? OR phone = ?)
+          AND (LOWER(username) = %s OR LOWER(email) = %s OR phone = %s)
         """,
         (ident_lower, ident_lower, ident),
     )
@@ -169,7 +169,7 @@ def login(payload: LoginRequest, request: Request, conn: pyodbc.Connection = Dep
             ua = request.headers.get("User-Agent", "")[:500]
             execute(
                 conn,
-                "INSERT INTO dbo.SecurityLogs (user_id, event_type, ip_address, user_agent) VALUES (?, N'LOGIN_FAILED', ?, ?)",
+                "INSERT INTO SecurityLogs (user_id, event_type, ip_address, user_agent) VALUES (%s, 'LOGIN_FAILED', %s, %s)",
                 (user["user_id"], ip_addr, ua),
                 commit=True,
             )
@@ -182,7 +182,7 @@ def login(payload: LoginRequest, request: Request, conn: pyodbc.Connection = Dep
 
     execute(
         conn,
-        "UPDATE dbo.Users SET last_login_at = SYSDATETIMEOFFSET() WHERE user_id = ?",
+        "UPDATE Users SET last_login_at = NOW() WHERE user_id = %s",
         (user["user_id"],),
         commit=True,
     )
@@ -190,7 +190,7 @@ def login(payload: LoginRequest, request: Request, conn: pyodbc.Connection = Dep
 
 
 @router.post("/refresh")
-def refresh_token(payload: RefreshRequest, request: Request, conn: pyodbc.Connection = Depends(get_db)):
+def refresh_token(payload: RefreshRequest, request: Request, conn: PgConnection = Depends(get_db)):
     decoded = decode_jwt_token(payload.refresh_token, expected_type="refresh")
     jti = str(decoded["jti"])
     user_id = int(decoded["sub"])
@@ -199,8 +199,8 @@ def refresh_token(payload: RefreshRequest, request: Request, conn: pyodbc.Connec
         conn,
         """
         SELECT token_id, user_id, refresh_token_hash, expires_at, revoked_at
-        FROM dbo.UserRefreshTokens
-        WHERE jti = ? AND user_id = ?
+        FROM UserRefreshTokens
+        WHERE jti = %s AND user_id = %s
         """,
         (jti, user_id),
     )
@@ -214,8 +214,8 @@ def refresh_token(payload: RefreshRequest, request: Request, conn: pyodbc.Connec
         """
         SELECT user_id, username, email, role, full_name, phone,
                cccd_masked, avatar_url, certificate_serial, is_active, status
-        FROM dbo.Users
-        WHERE user_id = ? AND deleted_at IS NULL
+        FROM Users
+        WHERE user_id = %s AND deleted_at IS NULL
         """,
         (user_id,),
     )
@@ -225,7 +225,7 @@ def refresh_token(payload: RefreshRequest, request: Request, conn: pyodbc.Connec
     # Rotate refresh token
     execute(
         conn,
-        "UPDATE dbo.UserRefreshTokens SET revoked_at = SYSDATETIMEOFFSET() WHERE token_id = ?",
+        "UPDATE UserRefreshTokens SET revoked_at = NOW() WHERE token_id = %s",
         (stored["token_id"],),
         commit=True,
     )
@@ -236,7 +236,7 @@ def refresh_token(payload: RefreshRequest, request: Request, conn: pyodbc.Connec
 def logout(
     payload: LogoutRequest | None = None,
     current_user: dict = Depends(get_current_user),
-    conn: pyodbc.Connection = Depends(get_db),
+    conn: PgConnection = Depends(get_db),
 ):
     revoke_access_token(conn, current_user["_jti"], int(current_user["user_id"]), current_user["_exp"])
     if payload and payload.refresh_token:
@@ -244,7 +244,7 @@ def logout(
             decoded = decode_jwt_token(payload.refresh_token, expected_type="refresh")
             execute(
                 conn,
-                "UPDATE dbo.UserRefreshTokens SET revoked_at = SYSDATETIMEOFFSET() WHERE jti = ? AND user_id = ?",
+                "UPDATE UserRefreshTokens SET revoked_at = NOW() WHERE jti = %s AND user_id = %s",
                 (str(decoded["jti"]), int(current_user["user_id"])),
                 commit=True,
             )
@@ -254,7 +254,7 @@ def logout(
 
 
 @router.post("/register", status_code=201)
-async def register(payload: RegisterRequest, request: Request, conn: pyodbc.Connection = Depends(get_db)):
+async def register(payload: RegisterRequest, request: Request, conn: PgConnection = Depends(get_db)):
     email = payload.email.strip().lower()
     username = (payload.username or "").strip()
     full_name = payload.full_name.strip()
@@ -276,7 +276,7 @@ async def register(payload: RegisterRequest, request: Request, conn: pyodbc.Conn
 
     dup = query_one(
         conn,
-        "SELECT user_id FROM dbo.Users WHERE deleted_at IS NULL AND (LOWER(email) = ? OR LOWER(username) = ? OR phone = ? OR cccd = ?)",
+        "SELECT user_id FROM Users WHERE deleted_at IS NULL AND (LOWER(email) = %s OR LOWER(username) = %s OR phone = %s OR cccd = %s)",
         (email, username.lower(), phone, cccd),
     )
     if dup:
@@ -288,15 +288,15 @@ async def register(payload: RegisterRequest, request: Request, conn: pyodbc.Conn
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO dbo.Users (username, email, password_hash, role, full_name, phone, cccd, cccd_masked, email_verified, is_active, status)
-        OUTPUT INSERTED.user_id
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, N'PENDING')
+        INSERT INTO Users (username, email, password_hash, role, full_name, phone, cccd, cccd_masked, email_verified, is_active, status)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, FALSE, FALSE, 'PENDING')
+        RETURNING user_id
         """,
         (username, email, pw_hash, role, full_name, phone, cccd, cccd_masked),
     )
     new_id = int(cur.fetchone()[0])
     cur.execute(
-        "INSERT INTO dbo.UserProfiles (user_id, full_name, email, phone, cccd) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO UserProfiles (user_id, full_name, email, phone, cccd) VALUES (%s, %s, %s, %s, %s)",
         (new_id, full_name, email, phone, cccd),
     )
     conn.commit()
@@ -313,12 +313,12 @@ async def register(payload: RegisterRequest, request: Request, conn: pyodbc.Conn
                 raise HTTPException(status_code=502, detail=f"CA Server từ chối phát hành OTP: {detail}")
             ca_data = ca_res.json()
     except httpx.RequestError as exc:
-        execute(conn, "DELETE FROM dbo.UserProfiles WHERE user_id = ?", (new_id,), commit=True)
-        execute(conn, "DELETE FROM dbo.Users WHERE user_id = ?", (new_id,), commit=True)
+        execute(conn, "DELETE FROM UserProfiles WHERE user_id = %s", (new_id,), commit=True)
+        execute(conn, "DELETE FROM Users WHERE user_id = %s", (new_id,), commit=True)
         raise HTTPException(status_code=503, detail=f"Không thể kết nối CA Server ({settings.THIRDPARTY_CA_URL}): {exc}")
     except HTTPException:
-        execute(conn, "DELETE FROM dbo.UserProfiles WHERE user_id = ?", (new_id,), commit=True)
-        execute(conn, "DELETE FROM dbo.Users WHERE user_id = ?", (new_id,), commit=True)
+        execute(conn, "DELETE FROM UserProfiles WHERE user_id = %s", (new_id,), commit=True)
+        execute(conn, "DELETE FROM Users WHERE user_id = %s", (new_id,), commit=True)
         raise
 
     res: dict = {
@@ -336,10 +336,10 @@ async def register(payload: RegisterRequest, request: Request, conn: pyodbc.Conn
 
 
 @router.post("/register/resend-otp")
-async def resend_register_otp(payload: ResendRegisterOtpRequest, conn: pyodbc.Connection = Depends(get_db)):
+async def resend_register_otp(payload: ResendRegisterOtpRequest, conn: PgConnection = Depends(get_db)):
     user = query_one(
         conn,
-        "SELECT user_id, email, cccd, status FROM dbo.Users WHERE user_id = ? AND deleted_at IS NULL",
+        "SELECT user_id, email, cccd, status FROM Users WHERE user_id = %s AND deleted_at IS NULL",
         (payload.user_id,),
     )
     if not user:
@@ -375,7 +375,7 @@ async def resend_register_otp(payload: ResendRegisterOtpRequest, conn: pyodbc.Co
 
 
 @router.post("/verify-otp")
-async def verify_otp(payload: VerifyOtpRequest, request: Request, conn: pyodbc.Connection = Depends(get_db)):
+async def verify_otp(payload: VerifyOtpRequest, request: Request, conn: PgConnection = Depends(get_db)):
     otp_code = payload.otp_code.strip()
     if not re.fullmatch(r"\d{6}", otp_code):
         raise HTTPException(status_code=400, detail="Mã OTP phải gồm đúng 6 chữ số.")
@@ -384,7 +384,7 @@ async def verify_otp(payload: VerifyOtpRequest, request: Request, conn: pyodbc.C
         conn,
         """
         SELECT user_id, username, email, role, full_name, phone, cccd, cccd_masked, avatar_url, certificate_serial, status
-        FROM dbo.Users WHERE user_id = ? AND deleted_at IS NULL
+        FROM Users WHERE user_id = %s AND deleted_at IS NULL
         """,
         (payload.user_id,),
     )
@@ -422,11 +422,11 @@ async def verify_otp(payload: VerifyOtpRequest, request: Request, conn: pyodbc.C
     execute(
         conn,
         """
-        UPDATE dbo.Users
-        SET status = N'ACTIVE', is_active = 1, email_verified = 1,
-            certificate_serial = ?, certificate_pem = ?, public_key_pem = ?,
-            updated_at = SYSDATETIMEOFFSET()
-        WHERE user_id = ?
+        UPDATE Users
+        SET status = 'ACTIVE', is_active = TRUE, email_verified = TRUE,
+            certificate_serial = %s, certificate_pem = %s, public_key_pem = %s,
+            updated_at = NOW()
+        WHERE user_id = %s
         """,
         (cert_serial, cert_pem, pub_key_pem, payload.user_id),
         commit=True,
@@ -446,14 +446,14 @@ def auth_me(current_user: dict = Depends(get_current_user)):
 
 
 @router.post("/forgot-password")
-def forgot_password(payload: ForgotPasswordRequest, conn: pyodbc.Connection = Depends(get_db)):
+def forgot_password(payload: ForgotPasswordRequest, conn: PgConnection = Depends(get_db)):
     ident = payload.identifier.strip().lower()
     user = query_one(
         conn,
         """
         SELECT user_id, email, phone, full_name, status
-        FROM dbo.Users
-        WHERE deleted_at IS NULL AND (LOWER(email) = ? OR LOWER(username) = ? OR phone = ?)
+        FROM Users
+        WHERE deleted_at IS NULL AND (LOWER(email) = %s OR LOWER(username) = %s OR phone = %s)
         """,
         (ident, ident, payload.identifier.strip()),
     )
@@ -467,10 +467,11 @@ def forgot_password(payload: ForgotPasswordRequest, conn: pyodbc.Connection = De
     recent = query_one(
         conn,
         """
-        SELECT TOP (1) DATEDIFF(SECOND, created_at, SYSDATETIMEOFFSET()) AS elapsed
-        FROM dbo.OtpVerifications
-        WHERE user_id = ? AND purpose = N'RESET_PASSWORD' AND consumed_at IS NULL
+        SELECT EXTRACT(EPOCH FROM (NOW() - created_at))::INT AS elapsed
+        FROM OtpVerifications
+        WHERE user_id = %s AND purpose = 'RESET_PASSWORD' AND consumed_at IS NULL
         ORDER BY otp_id DESC
+        LIMIT 1
         """,
         (uid,),
     )
@@ -480,7 +481,7 @@ def forgot_password(payload: ForgotPasswordRequest, conn: pyodbc.Connection = De
 
     execute(
         conn,
-        "UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE user_id = ? AND purpose = N'RESET_PASSWORD' AND consumed_at IS NULL",
+        "UPDATE OtpVerifications SET consumed_at = NOW() WHERE user_id = %s AND purpose = 'RESET_PASSWORD' AND consumed_at IS NULL",
         (uid,),
         commit=True,
     )
@@ -489,8 +490,8 @@ def forgot_password(payload: ForgotPasswordRequest, conn: pyodbc.Connection = De
     execute(
         conn,
         """
-        INSERT INTO dbo.OtpVerifications (user_id, purpose, channel, destination, code_hash, expires_at)
-        VALUES (?, N'RESET_PASSWORD', N'EMAIL', ?, ?, ?)
+        INSERT INTO OtpVerifications (user_id, purpose, channel, destination, code_hash, expires_at)
+        VALUES (%s, 'RESET_PASSWORD', 'EMAIL', %s, %s, %s)
         """,
         (uid, to_email, hash_token(otp), expires_at),
         commit=True,
@@ -506,7 +507,7 @@ def forgot_password(payload: ForgotPasswordRequest, conn: pyodbc.Connection = De
             send_err = str(exc)
 
     if not email_sent and settings.OTP_ENABLED:
-        execute(conn, "UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE user_id = ? AND purpose = N'RESET_PASSWORD' AND consumed_at IS NULL", (uid,), commit=True)
+        execute(conn, "UPDATE OtpVerifications SET consumed_at = NOW() WHERE user_id = %s AND purpose = 'RESET_PASSWORD' AND consumed_at IS NULL", (uid,), commit=True)
         raise HTTPException(status_code=502, detail=f"Không gửi được email OTP: {send_err or 'Thiếu cấu hình SMTP'}")
 
     res: dict = {
@@ -526,14 +527,14 @@ def forgot_password(payload: ForgotPasswordRequest, conn: pyodbc.Connection = De
 
 
 @router.post("/reset-password")
-def reset_password(payload: ResetPasswordRequest, conn: pyodbc.Connection = Depends(get_db)):
+def reset_password(payload: ResetPasswordRequest, conn: PgConnection = Depends(get_db)):
     ident = payload.identifier.strip().lower()
     user = query_one(
         conn,
         """
         SELECT user_id
-        FROM dbo.Users
-        WHERE deleted_at IS NULL AND (LOWER(email) = ? OR LOWER(username) = ? OR phone = ?)
+        FROM Users
+        WHERE deleted_at IS NULL AND (LOWER(email) = %s OR LOWER(username) = %s OR phone = %s)
         """,
         (ident, ident, payload.identifier.strip()),
     )
@@ -548,31 +549,32 @@ def reset_password(payload: ResetPasswordRequest, conn: pyodbc.Connection = Depe
     row = query_one(
         conn,
         """
-        SELECT TOP (1) otp_id, code_hash, attempt_count,
-               CASE WHEN expires_at > SYSDATETIMEOFFSET() THEN 1 ELSE 0 END AS is_valid
-        FROM dbo.OtpVerifications
-        WHERE user_id = ? AND purpose = N'RESET_PASSWORD' AND consumed_at IS NULL
+        SELECT otp_id, code_hash, attempt_count,
+               CASE WHEN expires_at > NOW() THEN 1 ELSE 0 END AS is_valid
+        FROM OtpVerifications
+        WHERE user_id = %s AND purpose = 'RESET_PASSWORD' AND consumed_at IS NULL
         ORDER BY otp_id DESC
+        LIMIT 1
         """,
         (uid,),
     )
     if not row:
         raise HTTPException(status_code=400, detail="Chưa có mã OTP hợp lệ. Vui lòng bấm gửi mã OTP.")
     if not row["is_valid"]:
-        execute(conn, "UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE otp_id = ?", (row["otp_id"],), commit=True)
+        execute(conn, "UPDATE OtpVerifications SET consumed_at = NOW() WHERE otp_id = %s", (row["otp_id"],), commit=True)
         raise HTTPException(status_code=400, detail="Mã OTP đã hết hạn. Vui lòng gửi lại mã mới.")
     if int(row["attempt_count"] or 0) >= 5:
-        execute(conn, "UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE otp_id = ?", (row["otp_id"],), commit=True)
+        execute(conn, "UPDATE OtpVerifications SET consumed_at = NOW() WHERE otp_id = %s", (row["otp_id"],), commit=True)
         raise HTTPException(status_code=400, detail="Nhập sai OTP quá 5 lần. Vui lòng gửi lại mã mới.")
     if row["code_hash"] != hash_token(code):
-        execute(conn, "UPDATE dbo.OtpVerifications SET attempt_count = attempt_count + 1 WHERE otp_id = ?", (row["otp_id"],), commit=True)
+        execute(conn, "UPDATE OtpVerifications SET attempt_count = attempt_count + 1 WHERE otp_id = %s", (row["otp_id"],), commit=True)
         raise HTTPException(status_code=400, detail="Mã OTP không chính xác.")
 
     _validate_strong_password(payload.new_password)
 
-    execute(conn, "UPDATE dbo.OtpVerifications SET consumed_at = SYSDATETIMEOFFSET() WHERE otp_id = ?", (row["otp_id"],))
+    execute(conn, "UPDATE OtpVerifications SET consumed_at = NOW() WHERE otp_id = %s", (row["otp_id"],))
     new_hash = hash_password(payload.new_password)
     # Giữ nguyên public_key_pem, certificate_serial, certificate_pem của user
-    execute(conn, "UPDATE dbo.Users SET password_hash = ?, updated_at = SYSDATETIMEOFFSET() WHERE user_id = ?", (new_hash, uid), commit=True)
-    execute(conn, "UPDATE dbo.UserRefreshTokens SET revoked_at = SYSDATETIMEOFFSET() WHERE user_id = ? AND revoked_at IS NULL", (uid,), commit=True)
+    execute(conn, "UPDATE Users SET password_hash = %s, updated_at = NOW() WHERE user_id = %s", (new_hash, uid), commit=True)
+    execute(conn, "UPDATE UserRefreshTokens SET revoked_at = NOW() WHERE user_id = %s AND revoked_at IS NULL", (uid,), commit=True)
     return {"message": "Đặt lại mật khẩu thành công. Vui lòng đăng nhập lại."}
