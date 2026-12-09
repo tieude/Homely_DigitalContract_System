@@ -1,0 +1,5 @@
+﻿fastapi>=0.100.0
+uvicorn[standard]>=0.20.0
+cryptography>=41.0.0
+pyodbc>=4.0.35
+pydantic>=2.0.0

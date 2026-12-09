@@ -1,0 +1,41 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+appsettings.Development.json
+appsettings.Local.json
+
+# CA Server Keys & Certificates
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+
+# Python (Main Backend & 3rd-Party Backend)
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.sqlite3
+*.db
+.ruff_cache/
+.pytest_cache/
+
+# C# / .NET WinForms (Visual Studio)
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+packages/
+TestResults/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
